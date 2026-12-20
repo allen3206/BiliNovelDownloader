@@ -15,6 +15,8 @@ class LayoutTests(unittest.TestCase):
         def area(root):
             root.attributes("-alpha", 0)
             root.tk.call("tk", "scaling", 96 / 72)
+            # 工作區和 Tk 的視窗上限須一起模擬，避免受 runner 實體桌面限制。
+            root.maxsize(1920, 1080)
             return 0, 0, 1920, 1080
 
         self.addCleanup(gc.collect)
@@ -33,8 +35,11 @@ class LayoutTests(unittest.TestCase):
                 for w, h, wide in [(1600, 980, True), (1024, 768, False)]:
                     app.geometry(f"{w}x{h}")
                     done = gui.tk.BooleanVar(app)
-                    app.after(220, done.set, True)
-                    app.wait_variable(done)
+                    app.update()
+                    if app._cover_timer is not None:
+                        app.after(220, done.set, True)
+                        app.wait_variable(done)
+                    self.assertEqual((app.winfo_width(), app.winfo_height()), (w, h))
                     photo = app.cover_label.image
                     self.assertEqual(app._wide_preview, wide)
                     self.assertEqual(app._description.grid_info()["column"], int(wide))
@@ -71,6 +76,7 @@ class LayoutTests(unittest.TestCase):
         def area(root):
             root.attributes("-alpha", 0)
             root.tk.call("tk", "scaling", percent / 75)
+            root.maxsize(width, area_height)
             return 0, 0, width, area_height
 
         with tempfile.TemporaryDirectory() as tmp, \

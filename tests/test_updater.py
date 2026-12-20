@@ -31,7 +31,12 @@ class KernelTests(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
-        self.base = Path(root.name)
+        # Windows runner 的 TEMP 可能是 8.3 短名；模擬正式程式的已解析根目錄。
+        self.base = Path(root.name).resolve()
+        warning = patch.object(gui.messagebox, "showwarning",
+                               side_effect=lambda title, msg: self.fail(f"{title}: {msg}"))
+        warning.start()
+        self.addCleanup(warning.stop)
         self.folder = self.base / "tools"
         self.folder.mkdir()
         self.path = self.folder / kernels.active_kernel()["filename"]
