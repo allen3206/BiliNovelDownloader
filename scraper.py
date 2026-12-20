@@ -1,8 +1,12 @@
-import io
-import re
+import hashlib
 import html
-import time
+import io
 import logging
+import os
+import re
+import time
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 from typing import Optional, List, Tuple
 from dataclasses import dataclass, field
 
@@ -10,51 +14,72 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image
 
-from core import USER_AGENT, get_base_path
+from core import MAX_VOLUMES, MAX_VOLUME_TITLE, USER_AGENT, get_base_path, parse_book
 from epub_tools import S2TW_CONVERTER
 
 
-# 下載器 log 出現這些字串時，視為網路／DNS 連線失敗
-PACKER_NETWORK_MARKERS = (
-    "Failed host lookup",   # DNS 解析不到網域
-    "SocketException",      # 連線層失敗，含 DNS、逾時、被拒
-    "ClientException",      # Dart http 連線異常
-    "HandshakeException",   # TLS 交握失敗，常見於連線被中間阻斷
-)
+COVER_HOSTS = {"tw.linovelib.com", "img.linovelib.com", "img.bilinovel.com"}
+MAX_COVER_BYTES = 8 * 1024 * 1024
+MAX_COVER_PIXELS = 16_000_000
+SINGLE_VOLUME = "單卷（未標卷名）"
 
 
-def packer_log_is_network_error(log_text: str) -> bool:
-    """判斷下載器 log 是否為網路／DNS 連線失敗。"""
-    return any(marker in log_text for marker in PACKER_NETWORK_MARKERS)
+def _cancelled(event):
+    if event is not None and event.is_set():
+        raise InterruptedError("已取消查詢")
 
 
-def classify_error(e: Exception) -> tuple[str, str]:
-    """回傳 (錯誤標題, 使用者友善訊息)"""
-    import requests as req_module
-    
-    if isinstance(e, FileNotFoundError):
-        return ("找不到下載器", 
-                "在 tools 資料夾中找不到 bili_novel_packer 執行檔。\n\n"
-                "請確認 tools 資料夾與主程式在同一層目錄，並且包含下載器 .exe 檔案。")
-    
-    if isinstance(e, req_module.ConnectionError):
-        return ("網路連線失敗",
-                "無法連接至嗶哩輕小說伺服器。\n\n請確認網路連線是否正常。")
-    
-    if isinstance(e, req_module.Timeout):
-        return ("連線逾時",
-                "伺服器回應超時，可能是網路不穩定或伺服器忙碌。\n\n請稍後再試。")
-    
-    msg = str(e)
-    if "404" in msg or "找不到" in msg:
-        return ("小說不存在",
-                "找不到對應的小說頁面。\n\n請確認輸入的網址或 ID 是否正確。")
-    
-    if "未偵測到下載檔案" in msg or "下載失敗" in msg:
-        return ("下載失敗",
-                f"{msg}\n\n請查閱程式目錄下 log 資料夾內的日誌檔案以取得詳細資訊。")
-    
-    return ("發生未預期錯誤", f"錯誤訊息：{msg}\n\n請截圖此訊息並回報給開發者。")
+def _body(response, limit, cancel_event):
+    if int(response.headers.get("Content-Length", "0")) > limit:
+        raise ValueError("回應超出大小上限")
+    data = bytearray()
+    for chunk in response.iter_content(65536):
+        _cancelled(cancel_event)
+        if len(data) + len(chunk) > limit:
+            raise ValueError("回應超出大小上限")
+        data.extend(chunk)
+    return data
+
+
+def _page(url, headers, event):
+    _cancelled(event)
+    with requests.get(url, headers=headers, timeout=(8, 15), stream=True, allow_redirects=False) as r:
+        code = r.status_code
+        if code != 200:
+            reason = {403: "網站拒絕存取", 429: "網站限流，請稍後再試", 404: "找不到此書"}
+            raise ValueError(f"HTTP {code}：" + reason.get(code, "網站服務異常" if code >= 500 else "頁面回應異常"))
+        return BeautifulSoup(_body(r, 8 * 1024 * 1024, event).decode("utf-8"), "lxml")
+
+
+def _check_cover_url(url):
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or parts.netloc.lower() not in COVER_HOSTS
+            or "\\" in url or any(ord(c) < 32 for c in url)):
+        raise ValueError("封面來源不在允許清單內")
+
+
+class BookMismatch(ValueError):
+    """書目或目錄明確指向其他書，不能視為一般預覽失敗。"""
+
+
+def _check_page_identity(soup, book):
+    """只用可辨識的書頁識別碼交叉核對，不跟隨頁內提供的網址。"""
+    for node in soup.select('meta[property="og:url"], link[rel~="canonical"]'):
+        value = node.get("content") if node.name == "meta" else node.get("href")
+        if not value:
+            continue
+        path = urlsplit(value.strip()).path
+        match = re.fullmatch(r"/novel/([0-9]+)(?:\.html|/catalog)?/?", path)
+        if match and (match[1].lstrip("0") or "0") != book.id:
+            raise BookMismatch("頁面書籍 ID 與輸入不符，請重新確認網址")
+
+
+def _decode_cover(data):
+    with Image.open(data) as source:
+        if source.width * source.height > MAX_COVER_PIXELS:
+            raise ValueError("封面像素過多")
+        return source.convert("RGB")
+
 
 @dataclass
 class NovelInfo:
@@ -71,23 +96,15 @@ class NovelInfo:
     volumes: List[Tuple[str, str]] = field(default_factory=list)
 
 class NovelScraper:
-    def __init__(self):
+    def __init__(self, *, cover_size=(200, 280)):
+        self.cover_size = cover_size
         self.headers = {'User-Agent': USER_AGENT}
 
-    def fetch_info(self, url: str) -> NovelInfo:
-        res = requests.get(url, headers=self.headers, timeout=60)
-        if res.status_code == 403:
-            raise Exception("被網站防火牆阻擋 (HTTP 403)，請確認網址或稍後再試。")
-        elif res.status_code != 200:
-            raise Exception(f"無法存取網頁 (HTTP {res.status_code})")
-            
-        res.encoding = 'utf-8'
-        try:
-            import lxml
-            parser = 'lxml'
-        except ImportError:
-            parser = 'html.parser'
-        soup = BeautifulSoup(res.text, parser)
+    def fetch_info(self, url: str, *, cancel_event=None) -> NovelInfo:
+        book = parse_book(url)
+        url = book.url
+        soup = _page(url, self.headers, cancel_event)
+        _check_page_identity(soup, book)
         info = NovelInfo(url=url)
         
         # 標題
@@ -99,6 +116,9 @@ class NovelScraper:
             if title_div:
                 info.title = title_div.get_text(strip=True)
                 
+        if not info.title.strip() or info.title == "未知書名":
+            raise ValueError("書目解析失敗：缺少書名")
+
         # 評價
         score_div = soup.find("div", class_="score-num")
         if score_div:
@@ -142,10 +162,12 @@ class NovelScraper:
             if img_tag and img_tag.get("src"):
                 info.cover_url = img_tag.get("src")
                 
-        if info.cover_url and not info.cover_url.startswith("http"):
-            domain = "https://tw.linovelib.com/"
-            info.cover_url = f"{domain}{info.cover_url.lstrip('/')}"
-            
+        if info.cover_url:
+            try:
+                info.cover_url = urljoin(url, info.cover_url)
+            except ValueError:
+                info.cover_url = None
+
         self._convert_info_to_tw(info)
         return info
 
@@ -181,55 +203,74 @@ class NovelScraper:
         info.latest = html.unescape(S2TW_CONVERTER.convert(info.latest))
         info.desc = html.unescape(S2TW_CONVERTER.convert(info.desc))
 
-    def fetch_catalog(self, url: str) -> List[Tuple[str, str]]:
-        cat_url = url.replace('.html', '/catalog')
-        res = requests.get(cat_url, headers=self.headers, timeout=60)
-        vols = []
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, 'html.parser')
-            vol_tags = soup.select('.chapter-bar h3')
-            for i, v in enumerate(vol_tags, 1):
-                v_name = v.get_text(strip=True)
-                vols.append((str(i), S2TW_CONVERTER.convert(v_name)))
-        return vols
+    def fetch_catalog(self, url: str, *, cancel_event=None) -> List[Tuple[str, str]]:
+        book = parse_book(url)
+        soup = _page(book.catalog, self.headers, cancel_event)
+        _check_page_identity(soup, book)
+        tags = soup.select(".chapter-bar h3")
+        if tags:
+            names = [tag.get_text(strip=True) for tag in tags]
+            if len(names) > MAX_VOLUMES or any(not name or len(name) > MAX_VOLUME_TITLE for name in names):
+                raise ValueError("目錄解析失敗：卷數超限、空白卷名或卷名過長")
+            return [(str(i), S2TW_CONVERTER.convert(name)) for i, name in enumerate(names, 1)]
+        chapter = re.compile(rf"^(?:https://tw\.linovelib\.com)?/novel/{book.id}/[0-9]+\.html$")
+        if soup.find("a", href=chapter):
+            return [("1", SINGLE_VOLUME)]
+        if soup.select_one(".chapter-list, .chapter-body, .volume-list, #volume-list"):
+            return []
+        raise ValueError("目錄解析失敗：找不到章節區塊")
 
-    def download_cover(self, cover_url: str, *, referer: Optional[str] = None) -> Optional['Image.Image']:
-        if not cover_url: return None
-        import hashlib
-        
-        cache_dir = get_base_path() / 'temp' / 'covers'
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        
-        url_hash = hashlib.md5(cover_url.encode('utf-8')).hexdigest()
-        cache_path = cache_dir / f"{url_hash}.jpg"
-        
-        # 檢查快取是否存在且未過期 (24小時)
-        if cache_path.exists():
-            if time.time() - cache_path.stat().st_mtime < 86400:
-                try:
-                    with Image.open(cache_path) as cached:
-                        img = cached.copy()
-                    img.thumbnail((200, 280), Image.LANCZOS)
-                    return img
-                except Exception:
-                    cache_path.unlink(missing_ok=True)
-            else:
-                cache_path.unlink(missing_ok=True)
-                
-        # 快取未命中或已過期：下載並存入快取
+    def download_cover(self, cover_url: str, *, referer=None, cancel_event=None):
+        if not cover_url:
+            return None
         try:
-            # 圖片站會檢查來源頁面；不要把 Referer 寫回共用 headers
+            _check_cover_url(cover_url)
+            _cancelled(cancel_event)
+            cache_dir = get_base_path() / "temp/covers"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache = cache_dir / (hashlib.md5(cover_url.encode()).hexdigest() + ".jpg")
+            if cache.is_file() and time.time() - cache.stat().st_mtime < 86400:
+                try:
+                    with cache.open("rb") as f:
+                        data = f.read(MAX_COVER_BYTES + 1)
+                    if len(data) <= MAX_COVER_BYTES:
+                        img = _decode_cover(io.BytesIO(data))
+                        img.thumbnail(self.cover_size, Image.Resampling.LANCZOS)
+                        return img
+                except (ValueError, OSError, Image.DecompressionBombError):
+                    pass
+
             headers = dict(self.headers)
             if referer:
-                headers['Referer'] = referer
-            res = requests.get(cover_url, headers=headers, timeout=15)
-            if res.status_code == 200:
-                with Image.open(io.BytesIO(res.content)) as source:
-                    img = source.convert('RGB')
-                img.save(cache_path, 'JPEG', quality=85)
-                img.thumbnail((200, 280), Image.LANCZOS)
-                return img
-            logging.warning("封面下載失敗: HTTP %s (%s)", res.status_code, cover_url)
-        except Exception as e:
-            logging.warning(f"封面下載失敗: {e}")
-        return None
+                headers["Referer"] = parse_book(referer).url
+            url = cover_url
+            for _ in range(4):
+                _cancelled(cancel_event)
+                _check_cover_url(url)
+                with requests.get(url, headers=headers, timeout=(8, 15), stream=True,
+                                  allow_redirects=False) as res:
+                    if res.status_code in (301, 302, 303, 307, 308):
+                        url = urljoin(url, res.headers["Location"])
+                        continue
+                    if res.status_code != 200:
+                        raise ValueError(f"HTTP {res.status_code}")
+                    img = _decode_cover(io.BytesIO(_body(res, MAX_COVER_BYTES, cancel_event)))
+                    break
+            else:
+                raise ValueError("封面重新導向過多")
+            _cancelled(cancel_event)
+            tmp = cache_dir / (uuid4().hex + ".tmp")
+            try:
+                with tmp.open("xb") as stream:
+                    img.save(stream, "JPEG", quality=85)
+                if tmp.stat().st_size <= MAX_COVER_BYTES:
+                    os.replace(tmp, cache)
+            finally:
+                tmp.unlink(missing_ok=True)
+            img.thumbnail(self.cover_size, Image.Resampling.LANCZOS)
+            return img
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logging.warning("封面載入失敗：%s", exc)
+            return None

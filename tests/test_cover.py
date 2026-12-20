@@ -1,4 +1,5 @@
 """封面 HTTP、快取與原生 Tk 執行緒交接測試，不連線至外部網站。"""
+import gc
 import hashlib
 import io
 import os
@@ -13,11 +14,20 @@ from PIL import Image
 import requests
 import gui
 import scraper
+from packer import PackerResult
+
+
+def response(status_code, content=b""):
+    res = requests.Response()
+    res.status_code = status_code
+    res._content = content
+    res._content_consumed = True
+    return res
 
 
 class CoverDownloadTests(unittest.TestCase):
     page = 'https://tw.linovelib.com/novel/2979.html'
-    url = 'https://fixture.invalid/cover.jpg'
+    url = 'https://img.linovelib.com/fixture.jpg'
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='cover-test-')
@@ -37,7 +47,7 @@ class CoverDownloadTests(unittest.TestCase):
 
     def test_success_referer_is_per_request_and_thumbnail_is_valid(self):
         original = dict(self.client.headers)
-        with patch.object(scraper.requests, 'get', return_value=Mock(status_code=200, content=self.jpeg)) as get:
+        with patch.object(scraper.requests, 'get', return_value=response(status_code=200, content=self.jpeg)) as get:
             image = self.fetch()
         self.assertEqual(get.call_args.kwargs['headers']['Referer'], self.page)
         self.assertEqual(self.client.headers, original)
@@ -48,7 +58,7 @@ class CoverDownloadTests(unittest.TestCase):
             self.assertEqual(cached.size, (400, 588))
 
     def test_http_403_is_logged_and_not_cached(self):
-        with patch.object(scraper.requests, 'get', return_value=Mock(status_code=403)), self.assertLogs(level='WARNING') as logs:
+        with patch.object(scraper.requests, 'get', return_value=response(status_code=403)), self.assertLogs(level='WARNING') as logs:
             self.assertIsNone(self.fetch())
         self.assertIn('403', ''.join(logs.output))
         self.assertFalse(self.cache.exists())
@@ -58,7 +68,7 @@ class CoverDownloadTests(unittest.TestCase):
             self.assertIsNone(self.fetch())
 
     def test_200_non_image_returns_failure(self):
-        with patch.object(scraper.requests, 'get', return_value=Mock(status_code=200, content=b'<html>error</html>')), self.assertLogs(level='WARNING'):
+        with patch.object(scraper.requests, 'get', return_value=response(status_code=200, content=b'<html>error</html>')), self.assertLogs(level='WARNING'):
             self.assertIsNone(self.fetch())
         self.assertFalse(self.cache.exists())
 
@@ -77,7 +87,7 @@ class CoverDownloadTests(unittest.TestCase):
     def test_corrupt_cache_is_refetched(self):
         self.cache.parent.mkdir(parents=True)
         self.cache.write_bytes(b'broken')
-        with patch.object(scraper.requests, 'get', return_value=Mock(status_code=200, content=self.jpeg)) as get:
+        with patch.object(scraper.requests, 'get', return_value=response(status_code=200, content=self.jpeg)) as get:
             self.assertIsNotNone(self.fetch())
         get.assert_called_once()
 
@@ -85,12 +95,16 @@ class CoverDownloadTests(unittest.TestCase):
         self.cache.parent.mkdir(parents=True)
         self.cache.write_bytes(self.jpeg)
         os.utime(self.cache, (time.time()-90000, time.time()-90000))
-        with patch.object(scraper.requests, 'get', return_value=Mock(status_code=200, content=self.jpeg)) as get:
+        with patch.object(scraper.requests, 'get', return_value=response(status_code=200, content=self.jpeg)) as get:
             self.assertIsNotNone(self.fetch())
         get.assert_called_once()
 
 
 class CoverTkTests(unittest.TestCase):
+    def tearDown(self):
+        # Tcl 只允許建視窗的執行緒釋放 Tk Variable 與影像。
+        gc.collect()
+
     def run_case(self, *, missing=False, failure=False, raised=False, photo_failure=False,
                  catalog_failure=False, auto_start=False):
         with tempfile.TemporaryDirectory(prefix='cover-tk-') as directory, \
@@ -100,7 +114,7 @@ class CoverTkTests(unittest.TestCase):
             app = gui.Application()
             app.withdraw()
             app.reset_info_labels()
-            app.set_app_state(gui.AppState.CHECKING)
+            app.url_var.set(CoverDownloadTests.page)
             info = scraper.NovelInfo(url=CoverDownloadTests.page,
                                      cover_url=None if missing else CoverDownloadTests.url)
             app.scraper = Mock()
@@ -112,7 +126,9 @@ class CoverTkTests(unittest.TestCase):
             if catalog_failure:
                 app.scraper.fetch_catalog.side_effect = ValueError('fixture catalog error')
             started = []
-            app.start_process = lambda: started.append(True)
+            def start(*args, **kwargs):
+                started.append(True)
+                return PackerResult(False, "cancelled")
             main_thread = threading.get_ident()
             photo_threads = []
             original_photo = gui.ImageTk.PhotoImage
@@ -123,8 +139,6 @@ class CoverTkTests(unittest.TestCase):
                     raise RuntimeError('fixture Tk image error')
                 return original_photo(*args, **kwargs)
 
-            worker = threading.Thread(target=app._thread_fetch_info,
-                                      args=(info.url, auto_start), daemon=True)
             deadline = time.monotonic()+5
             expired = []
 
@@ -138,8 +152,13 @@ class CoverTkTests(unittest.TestCase):
                     app.after(20, poll)
 
             try:
-                with patch.object(gui.ImageTk, 'PhotoImage', side_effect=photo):
-                    worker.start()
+                with patch.object(gui.ImageTk, 'PhotoImage', side_effect=photo), \
+                     patch.object(gui, "inspect_kernel", return_value=Mock(is_default=True)), \
+                     patch("jobs.find_downloader_exe", return_value=Path(directory) / "fake.exe"), \
+                     patch("jobs.run_interactive_packer", side_effect=start), \
+                     patch.object(app, "_show_result"):
+                    app.check_novel_info(auto_start=auto_start)
+                    worker = app.worker
                     app.after(20, poll)
                     app.mainloop()
                 worker.join(timeout=1)
@@ -161,7 +180,8 @@ class CoverTkTests(unittest.TestCase):
                 if missing:
                     app.scraper.download_cover.assert_not_called()
                 else:
-                    app.scraper.download_cover.assert_called_once_with(info.cover_url, referer=info.url)
+                    app.scraper.download_cover.assert_called_once_with(
+                        info.cover_url, referer=info.url, cancel_event=unittest.mock.ANY)
                 if not catalog_failure:
                     self.assertEqual(len(app.vol_tree_id.get_children()), 1)
                 if auto_start:

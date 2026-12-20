@@ -1,52 +1,77 @@
-import os
-import re
-import sys
-import time
-import json
 import ctypes
-import shutil
+from ctypes import wintypes
 import logging
-import threading
-import webbrowser
-import tkinter as tk
+import os
+import queue
 import socket as _socket
-from pathlib import Path
+import threading
+import time
+import tkinter as tk
+import webbrowser
 from enum import Enum, auto
-from datetime import datetime
+from tkinter import filedialog, font as tkfont, ttk, messagebox
 from typing import List, Tuple
-from tkinter import font as tkfont
-from tkinter import ttk, messagebox
 
-from PIL import ImageTk
+from PIL import Image, ImageOps, ImageTk
 
-from core import (DIR_DOWNLOADS, DIR_TRAD, VALID_URL_PATTERN,
-                  DOWNLOAD_TIMEOUT_SECONDS, STALL_TIMEOUT_SECONDS,
-                  get_resource_path, get_base_path, APP_VERSION, sanitize_filename)
-from scraper import NovelScraper, NovelInfo, classify_error, packer_log_is_network_error
-from epub_tools import S2TW_CONVERTER, process_downloaded_folder, clear_temp_directory
-from packer import find_downloader_exe, cleanup_orphaned_packer, run_interactive_packer
-from updater import APP_REPO, PACKER_REPO, get_local_packer_version, check_target
+from core import DIR_DOWNLOADS, get_resource_path, get_base_path, APP_VERSION, parse_book, volume_input
+from desktop import load_history, save_history, export_summary, trusts_kernel, remember_kernel
+from jobs import Job, run_job, startup_issues
+from kernels import PACKER_REPO, inspect_kernel
+from publication import JobResult
+from scraper import NovelScraper, NovelInfo
+from updater import check_updates, update_text
 
 
 _SINGLE_INSTANCE_PORT = 19876
 _lock_socket = None
+_SHOW = b"BND/1 show\n"
+_ACK = b"BND/1 OK\n"
+_VERIFIED = "#146B3A"
+_UNVERIFIED = "#895B00"  # 白／淺灰底用深金黃色，避免亮黃字難以閱讀。
+_MUTED = "#595959"
+
+
+def _read_handshake(conn, expected):
+    """TCP 可能分段到達；整次比對共用一秒，而非每段重設一秒。"""
+    deadline = time.monotonic() + 1
+    data = b""
+    while len(data) < len(expected):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        conn.settimeout(remaining)
+        part = conn.recv(32)
+        if not part:
+            return False
+        data += part
+        if not expected.startswith(data):
+            return False
+    return data == expected
+
 
 def _listen_for_reactivation(app: 'Application'):
-    """第一個實例在背景監聽，收到 show 訊號就把視窗帶到前景"""
+    listener, events = _lock_socket, app.events
+
     def _server():
         while True:
             try:
-                conn, _ = _lock_socket.accept()
-                msg = conn.recv(16).decode(errors='ignore').strip()
-                conn.close()
-                if msg == "show":
-                    app.after(0, _bring_to_front, app)
-            except Exception:
-                break
-    threading.Thread(target=_server, daemon=True).start()
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                with conn:
+                    if _read_handshake(conn, _SHOW):
+                        events.put((None, "show", None))
+                        conn.sendall(_ACK)
+            except OSError:
+                continue
+    thread = threading.Thread(target=_server, daemon=True)
+    thread.start()
+    return thread
+
 
 def _bring_to_front(app: 'Application'):
-    """把視窗帶到最前面"""
     app.deiconify()
     app.lift()
     app.focus_force()
@@ -55,29 +80,30 @@ def _bring_to_front(app: 'Application'):
     except Exception:
         pass
 
+
 def ensure_single_instance() -> bool:
-    """
-    回傳 True  : 這是第一個實例，可以繼續啟動
-    回傳 False : 已有實例在跑，已發送 show 訊號，應靜默退出
-    """
+    """已確認喚回才回傳 False；無關埠或無回應明示衝突。"""
     global _lock_socket
+    addr = ("127.0.0.1", _SINGLE_INSTANCE_PORT)
     sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-    sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 0)
     try:
-        sock.bind(('127.0.0.1', _SINGLE_INSTANCE_PORT))
+        if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(addr)
         sock.listen(5)
         _lock_socket = sock
         return True
     except OSError:
         sock.close()
-        try:
-            s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-            s.connect(('127.0.0.1', _SINGLE_INSTANCE_PORT))
-            s.sendall(b"show")
-            s.close()
-        except Exception:
-            pass
-        return False
+    try:
+        with _socket.create_connection(addr, timeout=1) as client:
+            client.sendall(_SHOW)
+            if _read_handshake(client, _ACK):
+                return False
+    except OSError:
+        pass
+    raise OSError("無法確認既有視窗，請檢查程式是否仍在執行或本機連接埠遭占用。")
+
 
 class AppState(Enum):
     IDLE = auto()
@@ -85,21 +111,41 @@ class AppState(Enum):
     DOWNLOADING = auto()
 
 class LogHandler(logging.Handler):
-    def __init__(self, text_widget):
+    def __init__(self, lines):
         super().__init__()
-        self.text_widget = text_widget
-        self.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+        self.lines = lines
+        self.omitted = 0
 
     def emit(self, record):
-        msg = self.format(record)
-        def append():
-            self.text_widget.configure(state="normal")
-            self.text_widget.insert("end", msg + "\n", record.levelname)
-            self.text_widget.see("end")
-            self.text_widget.configure(state="disabled")
-        self.text_widget.after(0, append)
+        # 背景程序不觸碰任何 Tk 物件；原始日誌仍獨立寫入檔案。
+        try:
+            self.lines.put_nowait((self.format(record)[:4096], record.levelname))
+        except queue.Full:
+            self.omitted += 1
+
+    def take_omitted(self):
+        self.acquire()
+        try:
+            count, self.omitted = self.omitted, 0
+            return count
+        finally:
+            self.release()
+
+
+def _work_area(root):
+    """主要顯示器可用區域，不包含工作列；Tk 已採用系統 DPI。"""
+    rect = wintypes.RECT()
+    if os.name == "nt" and ctypes.windll.user32.SystemParametersInfoW(
+            0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+        return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
 
 class Application(tk.Tk):
+    def px(self, value):
+        """只縮放像素常數；Tk 的字級、字元寬度和行數不再乘一次。"""
+        return round(value * self.ui_scale)
+
     def __init__(self):
         super().__init__()
         self.title(f"嗶哩輕小說自動下載與繁化工具 {APP_VERSION}")
@@ -112,57 +158,64 @@ class Application(tk.Tk):
             except Exception as e:
                 logging.warning(f"無法載入視窗圖示: {e}")
                 
-        width, height = 950, 700
-        screen_width = self.winfo_screenwidth()
-        screen_height = self.winfo_screenheight()
-        x = (screen_width // 2) - (width // 2)
-        y = (screen_height // 2) - (height // 2)
-        self.geometry(f"{width}x{height}+{x}+{y}")
-        self.minsize(width, height)
-        self.resizable(True, True)
-        self.configure(padx=10, pady=5)
+        left, top, area_w, area_h = _work_area(self)
+        self.ui_scale = round(self.winfo_fpixels("1i")) / 96
+        width = min(self.px(1024), area_w - self.px(24))
+        height = min(self.px(768), area_h - self.px(72))
+        self.compact = height < self.px(650)
+        self.short = height < self.px(515)
+        self.configure(padx=self.px(10), pady=self.px(5))
 
-        self.scraper = NovelScraper()
+        self.cover_size = tuple(self.px(n) for n in ((150, 210) if self.compact else (200, 280)))
+        # 只取一次較大的底圖；縮放時從同一張重繪，不再下載或反覆放大縮圖。
+        self.max_cover_size = (self.px(340), self.px(476))
+        self.scraper = NovelScraper(cover_size=self.max_cover_size)
+        self._cover_source = self._cover_timer = None
+        self._wide_preview = None
         self.app_state = AppState.IDLE
-        self.current_process = None
-        self.cancel_event = threading.Event()
-        self._abort_reason = None
-        self.last_activity_time = 0
+        self.events = queue.SimpleQueue()
+        self.lines = queue.Queue(maxsize=1000)
+        self.job = self.worker = self.last_result = None
+        self.closing = self.confirming = self.cleanup_blocked = False
         self.last_checked_url = ""
-        self._pg_reset()
+        self.preview_titles = None
 
         self._update_results = None       # 更新檢查結果，主程式與核心下載器各一筆
         self._update_checking = False
         self._update_menu_added = False
         self._update_win = None
 
+        self.withdraw()
         self.create_widgets()
+        self.update_idletasks()
+        # 設定選單後再指定用戶區大小，以免 Windows 從內容高度扣掉選單。
+        x = left + (area_w - width) // 2
+        y = top + max(0, (area_h - height - self.px(60)) // 2)
+        self.minsize(min(width, self.px(840)), min(height, self.px(600)))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.deiconify()
         self.setup_logging()
-        self._start_update_check()
-        
-        # 綁定視窗關閉事件
+        self._poll_id = self.after(40, self._poll)
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self._start_update_check()
+        issues = startup_issues(get_base_path())
+        if issues:
+            messagebox.showwarning("上次工作待核對", "\n".join(issues[:4]) +
+                "\n請核對兩側檔案與工作目錄的紀錄，保留未確認的資料。入庫暫停。")
 
-    def _load_history(self) -> list:
-        history_path = get_base_path() / 'history.json'
-        if history_path.exists():
-            try:
-                return json.loads(history_path.read_text(encoding='utf-8'))
-            except Exception as e:
-                logging.warning(f"歷史紀錄檔讀取失敗，已重置: {e}")
-                return []
-        return []
-
-    def _save_to_history(self, url: str, title: str):
-        history = self._load_history()
-        history = [h for h in history if h.get('url') != url]
-        history.insert(0, {'url': url, 'title': title, 'time': datetime.now().strftime('%Y-%m-%d %H:%M')})
-        history = history[:15]
-        history_path = get_base_path() / 'history.json'
+    def _load_history(self):
         try:
-            history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding='utf-8')
-        except Exception as e:
-            logging.warning(f"無法儲存歷史紀錄: {e}")
+            return load_history(get_base_path())
+        except OSError as exc:
+            logging.warning("歷史紀錄讀取失敗：%s", exc)
+            return []
+
+    def _save_to_history(self, url, title):
+        try:
+            save_history(get_base_path(), url, title)
+        except (OSError, ValueError) as exc:
+            logging.warning("歷史紀錄未儲存：%s", exc)
+
 
     def _show_history_menu(self):
         history = self._load_history()
@@ -187,20 +240,141 @@ class Application(tk.Tk):
             menu.grab_release()
 
     def _fill_url_from_history(self, url: str):
+        if self._busy():
+            return
         self.url_var.set(url)
         self.entry_url.configure(foreground="black")
-        self.last_checked_url = ""
         self.check_novel_info()
 
+    def _busy(self):
+        return self.job is not None or self.confirming or self.closing or self.cleanup_blocked
+
+    def _confirm(self, title, text):
+        self.confirming = True
+        try:
+            return messagebox.askyesno(title, text)
+        finally:
+            self.confirming = False
+
+    def _ask_kernel(self, choice):
+        win = tk.Toplevel(self)
+        win.title("使用未驗收的下載核心？")
+        win.transient(self)
+        win.resizable(False, False)
+        frame = ttk.Frame(win, padding=self.px(15))
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="此版本未經本工具驗收，可能與下載流程不相容。\n"
+                  "執行檔可存取你的檔案。請核對來源與雜湊；來源不明請取消。",
+                  wraplength=self.px(480)).pack(anchor="w")
+        ttk.Label(frame, text=choice.path.name, wraplength=self.px(480)).pack(anchor="w", pady=6)
+        ttk.Label(frame, text="SHA-256").pack(anchor="w")
+        digest = ttk.Entry(frame, width=66, font=("Consolas", 9))
+        digest.insert(0, choice.sha256)
+        digest.configure(state="readonly")
+        digest.pack(fill="x")
+        remember = tk.BooleanVar(win, value=False)
+        ttk.Checkbutton(frame, text="記住這個核心（檔案內容改變時再次詢問）",
+                        variable=remember).pack(anchor="w", pady=self.px(10))
+        accepted = False
+
+        def accept():
+            nonlocal accepted
+            accepted = True
+            win.destroy()
+
+        cancel = ttk.Button(frame, text="取消", command=win.destroy)
+        cancel.pack(side="right")
+        ttk.Button(frame, text="繼續使用", command=accept).pack(side="right", padx=6)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_width()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.grab_set()
+        cancel.focus_set()
+        self.wait_window(win)
+        return accepted, remember.get()
+
+    def _choose_kernel(self):
+        base = get_base_path()
+        self.confirming = True
+        try:
+            choice = inspect_kernel(base)
+            if not choice.is_default and not trusts_kernel(base, choice.sha256):
+                accepted, remember = self._ask_kernel(choice)
+                if not accepted:
+                    return None
+                if remember:
+                    try:
+                        remember_kernel(base, choice.sha256)
+                    except OSError:
+                        messagebox.showwarning("本次使用", "信任紀錄未儲存，下次仍會詢問。")
+            return choice
+        except ValueError as exc:
+            messagebox.showwarning("下載核心", str(exc))
+            return None
+        finally:
+            self.confirming = False
+
+    def _clear_kernel_trust(self):
+        try:
+            remember_kernel(get_base_path(), None)
+            messagebox.showinfo("下載核心", "已清除信任紀錄，下次使用未驗收版本時會再詢問。")
+        except OSError as exc:
+            messagebox.showerror("清除信任紀錄失敗", str(exc))
+
     def on_closing(self):
-        if self.app_state == AppState.DOWNLOADING:
-            if messagebox.askokcancel("退出確認", "目前正在下載中，確定要強制退出嗎？\n(這將終止所有下載與轉換進程)"):
-                self.cancel_download()
-                self.destroy()
+        if self.closing or self.confirming:
+            return
+        if self.cleanup_blocked:
+            messagebox.showwarning("尚未完成收尾", "請先核對本次工作目錄與下載程序，請勿重複啟動。")
+            return
+        if self.job and not self.job.cancel.is_set():
+            if not self._confirm("退出確認", "取消目前工作並等待收尾後關閉？"):
+                return
+        self.closing = True
+        if self.job:
+            self._request_cancel()
+            self.close_since = time.monotonic()
         else:
             self.destroy()
 
+    def destroy(self):
+        self._clear_cover_source()
+        for widget in (self.title_text, self.author_text, self.meta_text, self.update_text):
+            if getattr(widget, "_size_callback", None):
+                widget.after_cancel(widget._size_callback)
+        if getattr(self, "_poll_id", None):
+            self.after_cancel(self._poll_id)
+            self._poll_id = None
+        super().destroy()
+
+    def _open_work(self):
+        if self.last_result and self.last_result.work.is_dir():
+            try:
+                os.startfile(str(self.last_result.work))
+            except OSError as exc:
+                messagebox.showerror("開啟工作位置失敗", str(exc))
+        else:
+            messagebox.showinfo("本次工作", "目前沒有保留的工作目錄。")
+
+    def _export_summary(self):
+        if not self.last_result:
+            messagebox.showinfo("診斷摘要", "尚無工作結果。")
+            return
+        filename = filedialog.asksaveasfilename(title="匯出去識別診斷摘要（請使用新檔名）",
+                                              defaultextension=".txt")
+        if filename:
+            try:
+                export_summary(filename, self.last_result)
+            except OSError as exc:
+                messagebox.showerror("診斷匯出失敗", str(exc))
+
+
     def create_widgets(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.rowconfigure(3, weight=3, minsize=self.px(125 if self.short else 155))
         self._build_menu()
         self._build_url_frame()
         self._build_settings_frame()
@@ -211,6 +385,11 @@ class Application(tk.Tk):
         self.menubar = tk.Menu(self)
         file_menu = tk.Menu(self.menubar, tearoff=0)
         file_menu.add_command(label="開啟下載資料夾", command=self._open_downloads_folder)
+        file_menu.add_command(label="開啟本次工作位置", command=self._open_work)
+        file_menu.add_command(label="匯出去識別診斷摘要…", command=self._export_summary)
+        file_menu.add_separator()
+        file_menu.add_command(label="開啟下載核心資料夾", command=self._open_tools)
+        file_menu.add_command(label="清除核心信任紀錄", command=self._clear_kernel_trust)
         self.menubar.add_cascade(label="檔案", menu=file_menu)
         help_menu = tk.Menu(self.menubar, tearoff=0)
         help_menu.add_command(label="檢查更新", command=lambda: self._show_update_window(recheck=True))
@@ -269,6 +448,16 @@ class Application(tk.Tk):
         except Exception:
             webbrowser.open(path.as_uri())
 
+    def _open_tools(self):
+        folder = get_base_path() / "tools"
+        if not folder.is_dir():
+            messagebox.showwarning("下載核心", "找不到 tools 資料夾，請重新解壓完整程式。")
+            return
+        try:
+            os.startfile(str(folder))
+        except OSError as exc:
+            messagebox.showerror("開啟核心資料夾失敗", str(exc))
+
     def _open_downloads_folder(self):
         folder = get_base_path() / DIR_DOWNLOADS
         try:
@@ -283,25 +472,30 @@ class Application(tk.Tk):
             return
         self._update_checking = True
         self._refresh_update_window()
-        threading.Thread(target=self._thread_check_updates, daemon=True).start()
+        try:
+            threading.Thread(target=self._thread_check_updates, daemon=True).start()
+        except RuntimeError:
+            self._apply_update_results({})
 
     def _thread_check_updates(self):
-        packer_exe = find_downloader_exe(get_base_path())
-        results = {
-            'app': check_target(APP_REPO, APP_VERSION),
-            'packer': check_target(PACKER_REPO, get_local_packer_version(packer_exe)),
-        }
-        self._update_results = results
-        self._update_checking = False
-        self.after(0, self._apply_update_results)
+        try:
+            results = check_updates(get_base_path())
+        except Exception:
+            logging.exception("更新檢查失敗")
+            results = {k: dict(status="network") for k in ("app", "packer")}
+        self.events.put((None, "updates", results))
 
-    def _apply_update_results(self):
-        results = self._update_results or {}
-        if (not self._update_menu_added
-                and any(r.get('status') == 'update' for r in results.values())):
+    def _apply_update_results(self, results):
+        self._update_checking = False
+        self._update_results = results
+        available = any(r.get('status') == 'update' for r in results.values())
+        if not self._update_menu_added and available:
             self.menubar.add_command(label="有可用更新",
                                      command=lambda: self._show_update_window(recheck=False))
             self._update_menu_added = True
+        elif self._update_menu_added and not available:
+            self.menubar.delete("有可用更新")
+            self._update_menu_added = False
         self._refresh_update_window()
 
     def _show_update_window(self, recheck=False):
@@ -328,30 +522,30 @@ class Application(tk.Tk):
         frm = ttk.Frame(win, padding=20)
         frm.pack(fill="both", expand=True)
 
-        local_packer = get_local_packer_version(find_downloader_exe(get_base_path()))
         self._upd_labels = {}
-        rows = (('app', '主程式', APP_VERSION),
-                ('packer', '核心下載器', f"v{local_packer}" if local_packer else "無法判定"))
-        for i, (key, name, current) in enumerate(rows):
+        for i, (key, name) in enumerate((("app", "主程式"), ("packer", "核心下載器"))):
             base = i * 2
             pad_top = (0, 0) if i == 0 else (10, 0)
             ttk.Label(frm, text=name, font=("Microsoft JhengHei", 10, "bold")).grid(
                 row=base, column=0, sticky="w", pady=pad_top)
-            ttk.Label(frm, text=current).grid(row=base, column=1, sticky="w", padx=(15, 0), pady=pad_top)
-            ttk.Label(frm, text="最新版本").grid(row=base + 1, column=0, sticky="w")
-            latest = ttk.Label(frm, text="檢查中…", foreground="gray")
+            local = ttk.Label(frm, text=APP_VERSION if key == "app" else "檢查中…", wraplength=self.px(340))
+            local.grid(row=base, column=1, sticky="w", padx=(15, 0), pady=pad_top)
+            ttk.Label(frm, text="上游可取得").grid(row=base + 1, column=0, sticky="w")
+            latest = ttk.Label(frm, text="檢查中…", foreground="gray", wraplength=self.px(340))
             latest.grid(row=base + 1, column=1, sticky="w", padx=(15, 0))
             link = ttk.Label(frm, text="前往下載", foreground="#0066CC", cursor="hand2")
             link.grid(row=base + 1, column=2, sticky="w", padx=(10, 0))
             link.grid_remove()
-            self._upd_labels[key] = {'latest': latest, 'link': link}
+            self._upd_labels[key] = {'local': local, 'latest': latest, 'link': link}
 
-        self._upd_warn = ttk.Label(frm, text="", foreground="#B25900", wraplength=320)
+        self._upd_warn = ttk.Label(frm, text="", foreground=_UNVERIFIED, wraplength=self.px(420))
         self._upd_warn.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
         self._upd_warn.grid_remove()
 
         btnf = ttk.Frame(frm)
         btnf.grid(row=5, column=0, columnspan=3, sticky="e", pady=(15, 0))
+        ttk.Button(btnf, text="核心上游版本頁", command=lambda: webbrowser.open(
+            f"https://github.com/{PACKER_REPO}/releases")).pack(side="left", padx=(0, 5))
         self._upd_recheck_btn = ttk.Button(btnf, text="重新檢查",
                                            command=lambda: self._show_update_window(recheck=True))
         self._upd_recheck_btn.pack(side="left", padx=(0, 5))
@@ -375,22 +569,32 @@ class Application(tk.Tk):
             widgets = self._upd_labels[key]
             r = results.get(key)
             if checking or not r:
-                widgets['latest'].config(text="檢查中…" if checking else "—", foreground="gray")
+                widgets['local'].config(text=APP_VERSION if key == "app" else "檢查中…" if checking else "未確認",
+                                        foreground=_MUTED)
+                widgets['latest'].config(text="檢查中…" if checking else "—", foreground=_MUTED)
                 widgets['link'].grid_remove()
                 continue
-            status = r['status']
-            if status == 'update':
-                widgets['latest'].config(text=r['latest'], foreground="#0066CC")
-                widgets['link'].bind("<Button-1>", lambda e, u=r['url']: webbrowser.open(u))
+            local = r.get("local") or "未確認"
+            local_color = remote_color = _MUTED
+            link = r.get("url") if r.get("status") == "update" else None
+            if key == "packer":
+                if r.get("detail"):
+                    local += " · " + r["detail"]
+                local_color = _VERIFIED if r.get("local_status") in ("approved", "baseline") else _UNVERIFIED
+                if r.get("recommended"):
+                    remote_color = _VERIFIED
+                elif r.get("latest") or r.get("status") in ("unknown", "incomplete"):
+                    remote_color = _UNVERIFIED
+            elif r.get("status") in ("latest", "ahead"):
+                remote_color = _VERIFIED
+            elif link:
+                remote_color = "#0066CC"
+            widgets['local'].config(text=local, foreground=local_color)
+            widgets['latest'].config(text=update_text(r, include_local=False), foreground=remote_color)
+            if link:
+                widgets['link'].bind("<Button-1>", lambda e, u=link: webbrowser.open(u))
                 widgets['link'].grid()
-            elif status == 'latest':
-                widgets['latest'].config(text=f"{r['latest']}（已是最新）", foreground="green")
-                widgets['link'].grid_remove()
-            elif status == 'no_local':
-                widgets['latest'].config(text=r['latest'] or "—", foreground="black")
-                widgets['link'].grid_remove()
             else:
-                widgets['latest'].config(text="—", foreground="gray")
                 widgets['link'].grid_remove()
 
         statuses = [r.get('status') for r in results.values()]
@@ -411,15 +615,17 @@ class Application(tk.Tk):
 
     def _build_url_frame(self):
         frame_url = ttk.LabelFrame(self, text="小說來源與資訊預覽")
-        frame_url.pack(fill="x", pady=5)
+        frame_url.grid(row=0, column=0, sticky="nsew", pady=5)
+        frame_url.columnconfigure(0, weight=1)
+        frame_url.rowconfigure(1, weight=1)
         
         url_input_frame = tk.Frame(frame_url)
-        url_input_frame.pack(fill="x", padx=10, pady=5)
+        url_input_frame.grid(row=0, column=0, sticky="ew", padx=10, pady=5)
         
         ttk.Label(url_input_frame, text="輸入網址或數字 ID:").pack(side="left")
         self.url_var = tk.StringVar()
         self.placeholder = "例如：https://tw.linovelib.com/novel/2.html 或 2"
-        self.entry_url = ttk.Entry(url_input_frame, textvariable=self.url_var, font=("Consolas", 11), width=50)
+        self.entry_url = ttk.Entry(url_input_frame, textvariable=self.url_var, font=("Consolas", 11), width=12)
         self.entry_url.pack(side="left", fill="x", expand=True, padx=5)
         self.entry_url.bind("<Return>", self.check_novel_info)
         
@@ -447,18 +653,44 @@ class Application(tk.Tk):
         self.go_url_btn = ttk.Button(url_input_frame, text="前往網址", command=self.open_url)
         self.go_url_btn.pack(side="left", padx=5)
 
-        preview_frame = tk.Frame(frame_url)
-        preview_frame.pack(fill="x", padx=10, pady=5)
+        # 矮工作區或長書名時只捲動預覽，不把操作區和分卷表擠出視窗。
+        viewport = tk.Canvas(frame_url, height=self.cover_size[1], width=1, highlightthickness=0)
+        viewport.grid(row=1, column=0, sticky="nsew", padx=10, pady=5)
+        scroll = ttk.Scrollbar(frame_url, orient="vertical", command=viewport.yview)
+        viewport.configure(yscrollcommand=scroll.set)
+        preview_frame = tk.Frame(viewport)
+        item = viewport.create_window(0, 0, anchor="nw", window=preview_frame)
+
+        def fit_preview(event=None):
+            width, height = viewport.winfo_width(), viewport.winfo_height()
+            if width > 1 and height > 1:
+                self._resize_preview(width, height)
+            needed = preview_frame.winfo_reqheight()
+            viewport.itemconfigure(item, width=width, height=height if height >= needed else 0)
+            viewport.configure(scrollregion=(0, 0, width, max(height, needed)))
+            if needed > height:
+                scroll.grid(row=1, column=1, sticky="ns", pady=5)
+            else:
+                scroll.grid_remove()
+
+        viewport.bind("<Configure>", fit_preview)
+        preview_frame.bind("<Configure>", fit_preview)
+        self._fit_preview = fit_preview
+        self._preview_canvas = viewport
         
-        self.cover_container = tk.Frame(preview_frame, width=200, height=280, bg="lightgray")
-        self.cover_container.pack(side="left", padx=(0, 10))
+        self.cover_container = tk.Frame(preview_frame, width=self.cover_size[0], height=self.cover_size[1], bg="lightgray")
+        self.cover_container.pack(side="left", anchor="n", padx=(0, self.px(12)))
         self.cover_container.pack_propagate(False)
         
-        self.cover_label = tk.Label(self.cover_container, text="封面縮圖預覽", bg="lightgray", wraplength=150)
+        self.cover_label = tk.Label(self.cover_container, text="封面縮圖預覽", bg="lightgray",
+                                    borderwidth=0, highlightthickness=0, padx=0, pady=0,
+                                    wraplength=self.cover_size[0])
         self.cover_label.pack(expand=True, fill="both")
         
-        info_text_frame = tk.Frame(preview_frame)
-        info_text_frame.pack(side="left", fill="both", expand=True)
+        self._details = tk.Frame(preview_frame)
+        self._details.pack(side="left", fill="both", expand=True)
+        info_text_frame = self._metadata = tk.Frame(self._details)
+        info_text_frame.grid(row=0, column=0, sticky="new")
         
         self.title_text = self._make_info_field(info_text_frame, ("Microsoft JhengHei", 12, "bold"))
         self.title_text.pack(fill="x", pady=(0, 5))
@@ -474,14 +706,16 @@ class Application(tk.Tk):
         self._set_info_field(self.meta_text, "-")
         self._set_info_field(self.update_text, "-")
         
-        ttk.Label(info_text_frame, text="簡介：", font=("Microsoft JhengHei", 10)).pack(anchor="nw", pady=(2, 0))
+        self._description = tk.Frame(self._details)
+        ttk.Label(self._description, text="簡介：", font=("Microsoft JhengHei", 10)).pack(anchor="nw", pady=(2, 0))
 
-        desc_container = tk.Frame(info_text_frame)
-        desc_container.pack(anchor="nw", fill="x", expand=True, pady=(0, 5))
+        desc_container = tk.Frame(self._description)
+        desc_container.pack(anchor="nw", fill="both", expand=True, pady=(0, 5))
         desc_container.columnconfigure(0, weight=1)
+        desc_container.rowconfigure(0, weight=1)
 
         desc_v_scroll = ttk.Scrollbar(desc_container, orient="vertical")
-        self.desc_text = tk.Text(desc_container, height=7, font=("Microsoft JhengHei", 10), foreground="black",
+        self.desc_text = tk.Text(desc_container, height=2, font=("Microsoft JhengHei", 10), foreground="black",
                                  wrap="word", borderwidth=0, highlightthickness=0, insertwidth=0)
         self.desc_text.bind("<Key>", self._readonly_text_key)  # 唯讀但可選取
 
@@ -499,8 +733,38 @@ class Application(tk.Tk):
         self.desc_text.grid(row=0, column=0, sticky="nsew")
         self._set_desc("-")
 
-        self.status_label = ttk.Label(info_text_frame, text="", foreground="blue")
-        self.status_label.pack(anchor="nw", pady=(5, 0))
+        self.status_label = ttk.Label(self._details, text="", foreground="blue")
+        self._layout_details(False)
+
+    def _layout_details(self, wide):
+        if self._wide_preview == wide:
+            return
+        self._wide_preview = wide
+        # 寬螢幕不把單行簡介拉滿整個桌面，讓書目、簡介並排。
+        frame = self._details
+        frame.columnconfigure(0, weight=2, uniform="preview")
+        frame.columnconfigure(1, weight=3 if wide else 0, uniform="preview" if wide else "")
+        frame.rowconfigure(1, weight=0 if wide else 1)
+        frame.rowconfigure(2, weight=1 if wide else 0)
+        self._description.grid(row=0 if wide else 1, column=1 if wide else 0,
+                               rowspan=3 if wide else 1, sticky="nsew",
+                               padx=(self.px(16) if wide else 0, 0))
+        self.status_label.grid(row=1 if wide else 2, column=0, sticky="nw", pady=(5, 0))
+
+    def _resize_preview(self, width, height):
+        # 以主視窗寬度切換，避免捲軸顯隱在臨界寬度引發反覆排版。
+        self._layout_details(self.winfo_width() >= self.px(1350))
+        h = min(self.max_cover_size[1], max(self.px(168), min(height, width * 7 // 20)))
+        box = (round(h * 5 / 7), h)
+        if box == self.cover_size:
+            return
+        self.cover_size = box
+        self.cover_container.configure(width=box[0], height=box[1])
+        self.cover_label.configure(wraplength=box[0])
+        if self._cover_source is not None:
+            if self._cover_timer is not None:
+                self.after_cancel(self._cover_timer)
+            self._cover_timer = self.after(90, self._draw_cover)
 
     def _readonly_text_key(self, event):
         """讓 Text 唯讀但仍可選取, 複製"""
@@ -515,14 +779,17 @@ class Application(tk.Tk):
 
     def _autosize_info_field(self, widget):
         """依實際換行後的顯示行數調整 Text 高度，讓長字串完整顯示不被裁切"""
+        if widget.winfo_width() <= 1:
+            return
         try:
             res = widget.count("1.0", "end-1c", "displaylines")
             n = res[0] if isinstance(res, tuple) else res
         except Exception:
             n = 1
-        n = max(int(n or 1), 1)
+        n = min(2 if self.compact else 3, int(n or 0) + 1)
         if int(widget.cget("height")) != n:
             widget.configure(height=n)
+            self.after_idle(self._fit_preview)
 
     def _make_info_field(self, parent, font):
         """建立唯讀、可選取、會自動換行並依內容調整高度的資訊欄位"""
@@ -537,7 +804,9 @@ class Application(tk.Tk):
         """更新資訊欄位內容並在版面就緒後重算高度"""
         widget.delete("1.0", "end")
         widget.insert("1.0", text)
-        widget.after_idle(lambda: self._autosize_info_field(widget))
+        if getattr(widget, "_size_callback", None):
+            widget.after_cancel(widget._size_callback)
+        widget._size_callback = widget.after_idle(lambda: self._autosize_info_field(widget))
 
     def _set_desc(self, text):
         """更新簡介內容（唯讀 Text，免切換 state）"""
@@ -547,7 +816,7 @@ class Application(tk.Tk):
     def _build_settings_frame(self):
         # 設定區塊_分卷下載與進階選項
         settings_container = tk.Frame(self)
-        settings_container.pack(fill="x", pady=2)
+        settings_container.grid(row=1, column=0, sticky="ew", pady=2)
 
         # 2. 分卷下載設定
         frame_vol = ttk.LabelFrame(settings_container, text="分卷下載設定")
@@ -560,7 +829,8 @@ class Application(tk.Tk):
         self.vol_specific_var = tk.StringVar()
         self.vol_entry = ttk.Entry(frame_vol, textvariable=self.vol_specific_var, state="disabled", width=15)
         self.vol_entry.grid(row=1, column=1, sticky="w", padx=5)
-        ttk.Label(frame_vol, text="（例：1,2-9,11，可參考分卷對照表的編號）", foreground="gray", font=("Arial", 9)).grid(row=1, column=2, sticky="w")
+        ttk.Label(frame_vol, text="例：1,2-9,11（參考下方分卷編號）", foreground="gray",
+                  font=("Microsoft JhengHei", 9)).grid(row=0, column=1, sticky="w", padx=5)
         
         # 3. 進階選項
         frame_opt = ttk.LabelFrame(settings_container, text="進階選項")
@@ -571,24 +841,28 @@ class Application(tk.Tk):
         self.title_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(frame_opt, text="在每章開頭添加章節標題", variable=self.title_var).pack(anchor="w", padx=10, pady=2)
         
+        self.options = frame_vol.winfo_children() + frame_opt.winfo_children()
+
     def _build_run_frame(self):
         # 4. 狀態與執行
         frame_run = tk.Frame(self)
-        frame_run.pack(fill="x", pady=5)
+        frame_run.grid(row=2, column=0, sticky="ew", pady=5)
         
         self.start_btn = ttk.Button(frame_run, text="開始下載", command=self.start_process, width=20)
-        self.start_btn.pack(pady=(0, 2))
+        self.start_btn.pack(side="left" if self.short else "top", pady=(0, 2))
         
         self.progress_var = tk.StringVar(value="")
-        ttk.Label(frame_run, textvariable=self.progress_var, font=("Microsoft JhengHei", 10), foreground="black").pack()
+        ttk.Label(frame_run, textvariable=self.progress_var, font=("Microsoft JhengHei", 10),
+                  foreground="black").pack(side="left" if self.short else "top", expand=self.short)
 
-        self.progress_canvas = tk.Canvas(frame_run, width=500, height=14, bg='#E0E0E0', highlightthickness=0)
-        self.progress_rect = self.progress_canvas.create_rectangle(-100, 0, 0, 14, fill='#06B025', width=0)
+        self.progress_width = 150 if self.short else 500
+        self.progress_canvas = tk.Canvas(frame_run, width=self.px(self.progress_width), height=self.px(14), bg='#E0E0E0', highlightthickness=0)
+        self.progress_rect = self.progress_canvas.create_rectangle(0, 0, 0, 0, fill='#06B025', width=0)
         
     def _build_bottom_frame(self):
         # 下方區塊_分卷對照表與日誌視窗
         bottom_container = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
-        bottom_container.pack(fill="both", expand=True, pady=5)
+        bottom_container.grid(row=3, column=0, sticky="nsew", pady=5)
 
         # 2.5 分卷對照表
         frame_vol_ref = ttk.LabelFrame(bottom_container, text="分卷對照表")
@@ -608,17 +882,22 @@ class Application(tk.Tk):
         self.header_id.grid(row=0, column=0, sticky="nsew")
         self.header_name.grid(row=0, column=1, sticky="nsew")
 
-        self.vol_tree_id = ttk.Treeview(frame_vol_ref, columns=("id"), show="", selectmode="browse", height=1)
+        self.volume_font = tkfont.Font(root=self, family="Microsoft JhengHei", size=9)
+        style = "Volume.Treeview"
+        row_height = self.volume_font.metrics("linespace") + self.px(5)
+        ttk.Style(self).configure(style, font=self.volume_font, rowheight=row_height)
+        id_width = max(self.px(50), self.volume_font.measure("10000") + self.px(10))
+        self.vol_tree_id = ttk.Treeview(frame_vol_ref, columns=("id",), show="", selectmode="browse", height=1, style=style)
         self.vol_tree_id.column("#0", width=0, stretch=False)
-        self.vol_tree_id.column("id", width=50, minwidth=50, stretch=False, anchor="center")
+        self.vol_tree_id.column("id", width=id_width, minwidth=id_width, stretch=False, anchor="center")
         
         def handle_id_click(event):
             if self.vol_tree_id.identify_region(event.x, event.y) == "separator": return "break"
         self.vol_tree_id.bind("<Button-1>", handle_id_click)
         self.vol_tree_id.bind("<B1-Motion>", handle_id_click)
         
-        self.vol_tree_name = ttk.Treeview(frame_vol_ref, columns=("name"), show="", selectmode="browse", height=1)
-        self.vol_tree_name.column("name", width=160, minwidth=100, stretch=True, anchor="w")
+        self.vol_tree_name = ttk.Treeview(frame_vol_ref, columns=("name",), show="", selectmode="browse", height=1, style=style)
+        self.vol_tree_name.column("name", width=self.px(260), minwidth=self.px(100), stretch=True, anchor="w")
         
         vol_v_scroll = ttk.Scrollbar(frame_vol_ref, orient="vertical", command=sync_yview)
         vol_h_scroll = ttk.Scrollbar(frame_vol_ref, orient="horizontal", command=self.vol_tree_name.xview)
@@ -658,7 +937,7 @@ class Application(tk.Tk):
         log_v_scroll = ttk.Scrollbar(frame_log, orient="vertical")
         log_h_scroll = ttk.Scrollbar(frame_log, orient="horizontal")
         
-        self.log_text = tk.Text(frame_log, state="disabled", font=("Consolas", 9), wrap="none", width=40)
+        self.log_text = tk.Text(frame_log, state="disabled", font=("Consolas", 9), wrap="none", width=40, height=1)
         
         def set_log_sb(first, last, sb, orient):
             f, l = float(first), float(last)
@@ -687,7 +966,7 @@ class Application(tk.Tk):
         formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
         
         # GUI 顯示的 Log
-        gui_handler = LogHandler(self.log_text)
+        self.gui_handler = gui_handler = LogHandler(self.lines)
         gui_handler.setFormatter(formatter)
         logger.addHandler(gui_handler)
         
@@ -699,174 +978,40 @@ class Application(tk.Tk):
         logger.addHandler(file_handler)
 
     def open_url(self):
-        url_input = self.url_var.get().strip()
-        if not url_input or url_input == self.placeholder:
-            messagebox.showwarning("警告", "請先輸入網址 or ID！")
-            return
-        url = f"https://tw.linovelib.com/novel/{url_input}.html" if url_input.isdigit() else url_input
         try:
-            webbrowser.open(url)
-        except Exception as e:
-            messagebox.showerror("錯誤", f"無法開啟網址:\n{e}")
+            webbrowser.open(parse_book(self.url_var.get()).url)
+        except Exception as exc:
+            messagebox.showwarning("開啟網址失敗", str(exc))
 
     def on_vol_mode_change(self):
-        if self.vol_mode_var.get() == "all":
-            self.vol_entry.config(state="disabled")
-            self.vol_specific_var.set("")
-        else:
-            self.vol_entry.config(state="normal")
-            self.vol_entry.focus()
+        if not self._busy():
+            if self.vol_mode_var.get() == "all":
+                self.vol_entry.config(state="disabled")
+                self.vol_specific_var.set("")
+            else:
+                self.vol_entry.config(state="normal")
+                self.vol_entry.focus()
 
-    def set_app_state(self, state: AppState):
+    def set_app_state(self, state):
         self.app_state = state
-        if state == AppState.IDLE:
-            self.check_btn.config(state="normal", text="檢查並載入資訊")
+        idle = state == AppState.IDLE
+        for widget in [self.check_btn, self.history_btn, self.entry_url, *self.options]:
+            widget.configure(state="normal" if idle else "disabled")
+        if idle:
+            if self.vol_mode_var.get() == "all":
+                self.vol_entry.config(state="disabled")
             self.start_btn.config(state="normal", text="開始下載", command=self.start_process)
             self.progress_canvas.pack_forget()
-        elif state == AppState.CHECKING:
-            self.check_btn.config(state="disabled", text="檢查中...")
-            self.status_label.config(text="正在獲取小說資訊...", foreground="orange")
-        elif state == AppState.DOWNLOADING:
-            self._pg_reset()
-            self.check_btn.config(state="disabled")
-            self.start_btn.config(text="取消下載", command=self.cancel_download)
-            self.progress_canvas.pack(pady=(2, 0))
-            self.progress_canvas.coords(self.progress_rect, -100, 0, 0, 14)
-            self._animate_progress_bar()
-
-    def _animate_progress_bar(self):
-        """進度條：有真實章節進度時顯示填充，否則退回原滑動動畫"""
-        if self.app_state != AppState.DOWNLOADING:
-            return
-        coords = self.progress_canvas.coords(self.progress_rect)
-        if not coords:
-            return
-
-        frac = self._real_progress_fraction()
-        if frac is not None:
-            # 真實進度：從左端填到對應比例
-            self.progress_canvas.coords(self.progress_rect, 0, 0, frac * 500, 14)
-            # 進度數字與進度條同一輪更新，避免數字比進度條慢
-            if not self._pg_complete:
-                text = self._build_progress_text(self._pg_elapsed_str)
-                if text != self._pg_last_label:
-                    self._pg_last_label = text
-                    self.progress_var.set(text)
         else:
-            # fallback：尚無可用進度標記時維持滑動動畫
-            x1, y1, x2, y2 = coords
-            step, width = 6, 100
-            x1 += step
-            x2 += step
-            if x1 > 500:
-                x1, x2 = -width, 0
-            self.progress_canvas.coords(self.progress_rect, x1, y1, x2, y2)
+            self.start_btn.config(text="取消工作", command=self.cancel_download)
+            if state == AppState.CHECKING:
+                self.status_label.config(text="正在獲取小說資訊…", foreground="orange")
+            self.progress_canvas.pack(side="right" if self.short else "top", pady=(2, 0))
 
-        self.after(20, self._animate_progress_bar)
-
-    def _pg_reset(self):
-        """重置真實進度追蹤狀態（每次下載開始時呼叫）"""
-        self._pg_vols = None              # 卷名清單，來自 packer 的 PackArgument
-        self._pg_total = []               # 每卷總章數（該卷列目錄的 ==> 行數）
-        self._pg_fetch = []               # 每卷已抓取的章節頁數（GET {url} OK）
-        self._pg_res = []                 # 每卷已解析／打包完成的章數（OK 書名 行）
-        self._pg_cur = -1                 # 目前顯示的卷索引（0 起算，尚未開始為 -1）
-        self._pg_url_vol = {}             # 章節網址 → 卷索引，列目錄時建立
-        self._pg_fetched_urls = set()     # 已計入抓取的章節網址，避免重試重複計數
-        self._pg_active = False           # 是否已有抓取／解析活動，決定顯示真實進度或動畫
-        self._pg_complete = False         # 下載器成功結束，進度補滿 100%
-        self._pg_frac_hi = 0.0            # 已顯示過的最高比例，用來鉗制成只進不退
-        self._pg_elapsed_str = "00:00"    # 由監看執行緒每秒更新，供進度標籤顯示耗時
-        self._pg_last_label = None        # 已顯示的標籤文字，避免重複 set
-
-    def _match_vol(self, body: str) -> int:
-        """判斷這行章節屬於哪一卷，取最長相符的卷名以避免前綴撞名，找不到回 -1"""
-        best, best_len = -1, -1
-        for k, name in enumerate(self._pg_vols):
-            if body.startswith(name) and len(name) > best_len:
-                best, best_len = k, len(name)
-        return best
-
-    def _update_progress_from_line(self, raw_line: str):
-        """從下載器 log 逐行解析進度訊號（在 tail 執行緒呼叫）
-
-        下載一章要經兩階段：先「抓頁面」(`GET {url} OK`)、再「解析＋圖片＋打包」(`OK 書名`)
-        列目錄的 ==> 行同時帶卷名與章節網址，用來建「網址→卷索引」表並累計總章數
-        抓頁面與解析各算半步，進度條到滿代表兩階段都完成，避免頁抓完就滿進度條還在跑
-        0.2.43 兩階段交錯、0.2.44 先抓完再解析，皆適用
-        """
-        content = raw_line.lstrip('│ \t')
-        if self._pg_vols is None:
-            if content.startswith('PackArgument'):
-                m = re.search(r'packVolumes:\s*\[(.*)\]', content)
-                if m and m.group(1).strip():
-                    vols = [v.strip() for v in m.group(1).split(', ') if v.strip()]
-                    if vols:
-                        self._pg_vols = vols
-                        self._pg_total = [0] * len(vols)
-                        self._pg_fetch = [0] * len(vols)
-                        self._pg_res = [0] * len(vols)
-            return
-        if content.startswith('==> '):
-            body = content[4:]
-            k = self._match_vol(body)
-            if k >= 0:
-                self._pg_total[k] += 1
-                self._pg_url_vol[body.rsplit(' ', 1)[-1]] = k  # 最後一個 token 是章節網址
-        elif content.startswith('GET ') and content.endswith(' OK'):
-            parts = content.split(' ')
-            if len(parts) >= 2:
-                url = parts[1]
-                k = self._pg_url_vol.get(url)  # 只認章節頁網址，圖片等其他 GET 不在表中
-                if k is not None and url not in self._pg_fetched_urls and self._pg_fetch[k] < self._pg_total[k]:
-                    self._pg_fetched_urls.add(url)
-                    self._pg_fetch[k] += 1
-                    self._pg_cur = k
-                    self._pg_active = True
-        elif content.startswith('OK '):
-            k = self._match_vol(content[3:])
-            if k >= 0 and self._pg_res[k] < self._pg_total[k]:
-                self._pg_res[k] += 1
-                self._pg_cur = k
-                self._pg_active = True
-
-    def _real_progress_fraction(self):
-        """回傳整體進度比例 0.0~1.0；尚無可用資料時回 None（改用滑動動畫）"""
-        if self._pg_complete:
-            return 1.0
-        if not self._pg_active or not self._pg_vols or self._pg_cur < 0:
-            return None
-        # 每卷各佔 1/N，卷內以（已抓頁 + 已解析）/（2×總章）填充，兩階段各半步
-        n = len(self._pg_vols)
-        acc = 0.0
-        for k in range(n):
-            t = self._pg_total[k]
-            if t > 0:
-                acc += min((self._pg_fetch[k] + self._pg_res[k]) / (2 * t), 1.0)
-        overall = min(max(acc / n, 0.0), 1.0)
-        # 單調鉗制：只前進不後退
-        if overall < self._pg_frac_hi:
-            overall = self._pg_frac_hi
-        else:
-            self._pg_frac_hi = overall
-        return overall
-
-    def _build_progress_text(self, time_str: str) -> str:
-        """組合進度標籤文字；顯示章數由半步進度換算，與進度條同步"""
-        if not self._pg_active or not self._pg_vols or self._pg_cur < 0:
-            return f"狀態: 下載中...   (已耗時 {time_str})  "
-        k = self._pg_cur
-        total = self._pg_total[k]
-        if total <= 0:
-            return f"狀態: 下載中...   (已耗時 {time_str})  "
-        done = min(int((self._pg_fetch[k] + self._pg_res[k]) / 2), total)
-        if len(self._pg_vols) > 1:
-            core = f"第 {k + 1}/{len(self._pg_vols)} 卷 · 本卷 {done}/{total} 章"
-        else:
-            core = f"{done}/{total} 章"
-        return f"下載中… {core} · 已耗時 {time_str}"
 
     def reset_info_labels(self):
+        self._clear_cover_source()
+        self._preview_canvas.yview_moveto(0)
         self._set_info_field(self.title_text, "書名：尚未載入")
         self._set_info_field(self.author_text, "-")
         self._set_info_field(self.meta_text, "-")
@@ -881,83 +1026,194 @@ class Application(tk.Tk):
         self._cover_error = None
 
     def check_novel_info(self, event=None, auto_start=False):
-        if self.app_state == AppState.CHECKING:
-            messagebox.showinfo("提示", "正在獲取小說資訊中，請稍候...")
-            return
-        if self.app_state == AppState.DOWNLOADING:
-            return
-            
-        url_input = self.url_var.get().strip()
-        if not url_input or url_input == self.placeholder:
-            messagebox.showwarning("警告", "請輸入小說網址或數字 ID！")
-            return
-            
-        url = f"https://tw.linovelib.com/novel/{url_input}.html" if url_input.isdigit() else url_input
+        self._begin(download=auto_start, force_query=True)
 
-        if not url_input.isdigit() and not VALID_URL_PATTERN.match(url_input):
-            messagebox.showwarning(
-                "網址格式錯誤",
-                "請輸入有效的嗶哩輕小說網址或純數字 ID。\n\n"
-                "有效格式範例：\n"
-                "  · https://tw.linovelib.com/novel/2.html\n"
-                "  · 2"
-            )
-            return
+    def start_process(self):
+        self._begin(download=True)
 
-        self.url_var.set(url)
+    def _begin(self, download, force_query=False):
+        if self._busy() or self.app_state != AppState.IDLE:
+            return
+        try:
+            book = parse_book(self.url_var.get())
+            specific = download and self.vol_mode_var.get() == "specific"
+            volumes = volume_input(self.vol_specific_var.get()) if specific else "0"
+        except ValueError as exc:
+            messagebox.showwarning("輸入錯誤", str(exc))
+            return
+        query = force_query or not self.last_checked_url
+        mismatch = not query and self.last_checked_url != book.url
+        if mismatch and not self._confirm("直接下載", "網址與預覽不同。直接依新書的核心選單下載，不套用舊目錄？"):
+            return
+        kernel = self._choose_kernel() if download else None
+        if download and kernel is None:
+            return
+        titles = None if query or mismatch else self.preview_titles
+        job = Job(book, download, query, volumes, "1" if self.merge_var.get() else "2",
+                  "1" if self.title_var.get() else "2", titles, kernel)
+        self.job = job
+        self.started = time.monotonic()
+        self.stage = "查詢中" if query else "準備下載"
+        self.url_var.set(book.url)
         self.entry_url.icursor("end")
         self.entry_url.xview_moveto(1.0)
         self.entry_url.configure(foreground="black")
-            
-        if self.app_state != AppState.IDLE: return
-
-        self.set_app_state(AppState.CHECKING)
-        self.reset_info_labels()
-        self._set_info_field(self.title_text, "書名：載入中...")
-        
-        thread = threading.Thread(target=self._thread_fetch_info, args=(url, auto_start), daemon=True)
-        thread.start()
-
-    def _thread_fetch_info(self, url: str, auto_start: bool):
+        if query or mismatch:
+            self.last_checked_url = ""
+            self.preview_titles = None
+            self.reset_info_labels()
+            if mismatch:
+                self.cover_label.config(text="未預覽")
+                self.status_label.config(text="直接下載，未載入預覽")
+        if download:
+            self.last_result = None
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+        self.set_app_state(AppState.CHECKING if query else AppState.DOWNLOADING)
+        self.worker = threading.Thread(target=self._run_worker, args=(job,), daemon=True)
         try:
-            info = self.scraper.fetch_info(url)
-            self.after(0, lambda: self._apply_info_to_ui(info))
-            self.last_checked_url = url
-            
-            # 背景只下載/解碼 PIL 圖片；Tk 圖片由主執行緒建立
-            cover_img = None
-            cover_error = "未提供封面圖片"
-            if info.cover_url:
-                try:
-                    cover_img = self.scraper.download_cover(info.cover_url, referer=url)
-                    cover_error = None if cover_img is not None else "封面載入失敗，請重新載入資訊"
-                except Exception as e:
-                    logging.warning("封面載入失敗: %s", e)
-                    cover_error = "封面載入失敗，請重新載入資訊"
-            self.after(0, lambda img=cover_img, err=cover_error: self._apply_cover_to_ui(img, err))
-
-            # 抓取目錄
-            try:
-                vols = self.scraper.fetch_catalog(url)
-                if vols:
-                    self.after(0, lambda v=vols: self._apply_catalog_to_ui(v))
-                    self.after(0, lambda: self._set_info_status("小說資訊與目錄載入成功", "green"))
-                else:
-                    self.after(0, lambda: self._set_info_status("資訊載入成功 (但找不到目錄)", "orange"))
-            except Exception as e:
-                self.after(0, lambda err=e: self._set_info_status(f"載入完成 (目錄抓取失敗: {err})", "orange"))
-
-            if auto_start:
-                self.after(500, self.start_process)
-                
-        except Exception as e:
-            self.after(0, lambda err=e: self._handle_fetch_error(err))
-        finally:
-            self.after(0, self._reset_state_after_check)
-
-    def _reset_state_after_check(self):
-        if self.app_state == AppState.CHECKING:
+            self.worker.start()
+        except RuntimeError as exc:
+            self.job = self.worker = None
             self.set_app_state(AppState.IDLE)
+            messagebox.showerror("啟動失敗", str(exc))
+
+    def _run_worker(self, job):
+        def post(kind, payload):
+            self.events.put((job.id, kind, payload))
+        try:
+            result = run_job(job, get_base_path(), self.scraper, post)
+        except Exception as exc:
+            logging.exception("工作異常")
+            result = JobResult(get_base_path() / ".bnd-work" / job.id, None, failure=str(exc))
+        post("end", result)
+
+    def _dispatch(self, job_id, kind, payload):
+        if job_id is None:
+            if kind == "updates":
+                self._apply_update_results(payload)
+            elif kind == "show":
+                _bring_to_front(self)
+            return
+        if not self.job or self.job.id != job_id:
+            return
+        if kind == "end":
+            if self.worker.is_alive() or self.confirming:
+                # 終態可比 Thread.run 返回早到，也可能在模態對話內到達。
+                self.events.put((job_id, kind, payload))
+                return
+            self._finish(payload)
+        elif not self.job.cancel.is_set():
+            if kind == "download":
+                self.set_app_state(AppState.DOWNLOADING)
+                self.stage = "準備下載"
+            elif kind == "progress":
+                self.stage = payload
+                logging.info("%s", payload)
+            elif kind == "info":
+                self._apply_info_to_ui(payload)
+                self.last_checked_url = self.job.book.url
+            elif kind == "catalog":
+                self.preview_titles = tuple(name for _, name in payload)
+                self._apply_catalog_to_ui(payload)
+            elif kind == "preview":
+                image, error, status, color = payload
+                self._apply_cover_to_ui(image, error)
+                self._set_info_status(status, color)
+
+    def _flush_log(self):
+        if self.lines.empty():
+            return
+        self.log_text.configure(state="normal")
+        try:
+            omitted = self.gui_handler.take_omitted()
+            if omitted:
+                self.log_text.insert("end", f"畫面略過 {omitted} 筆訊息，完整內容見本機日誌。\n", "WARNING")
+            for _ in range(100):
+                try:
+                    msg, tag = self.lines.get_nowait()
+                except queue.Empty:
+                    break
+                self.log_text.insert("end", msg + "\n", tag)
+            excess = int(self.log_text.index("end-1c").split(".")[0]) - 1500
+            if excess > 0:
+                self.log_text.delete("1.0", f"{excess + 1}.0")
+            self.log_text.see("end")
+        finally:
+            self.log_text.configure(state="disabled")
+
+    def _poll(self):
+        self._poll_id = None
+        try:
+            # 避免在同一輪反覆派發尚未收尾的 end。
+            for _ in range(min(100, self.events.qsize())):
+                self._dispatch(*self.events.get_nowait())
+                if self.closing and not self.job:
+                    return
+            self._flush_log()
+            if self.cleanup_blocked and self.last_result.released and self.last_result.released():
+                self.cleanup_blocked = False
+                self.last_result.released = None
+                self.set_app_state(AppState.IDLE)
+                self.progress_var.set("程序已退出；本次失敗，請先核對工作位置")
+            if self.job:
+                now = time.monotonic()
+                if self.closing and now - self.close_since > 8:
+                    self.stage = "尚未完成收尾，請保留此視窗"
+                elapsed = int(now - self.started)
+                self.progress_var.set(f"{self.stage} · {elapsed // 60:02d}:{elapsed % 60:02d}")
+                x = int((now - self.started) * 160) % (self.progress_width + 100) - 100
+                self.progress_canvas.coords(self.progress_rect, self.px(x), 0, self.px(x + 100), self.px(14))
+        finally:
+            if not self.closing or self.job:
+                self._poll_id = self.after(40, self._poll)
+
+    def _finish(self, result):
+        job = self.job
+        self.job = self.worker = None
+        if result is not None:
+            self.last_result = result
+            if job.cancel.is_set() and not result.cancelled and not result.cleanup_failed:
+                result.late_cancel = True
+            self.cleanup_blocked = result.cleanup_failed
+            if result.counts["待核對"]:
+                self.closing = False
+            if self.cleanup_blocked:
+                self.closing = False
+                self.start_btn.configure(state="disabled", text="尚未完成收尾")
+            if self.app_state == AppState.CHECKING:
+                self.last_checked_url = ""
+                self.preview_titles = None
+                if result.cancelled:
+                    self.reset_info_labels()
+                    self.cover_label.config(text="已取消")
+                    self.status_label.config(text="已取消查詢", foreground="orange")
+                else:
+                    self._handle_fetch_error(result.failure)
+            self.progress_var.set(f"{result.title} · 耗時 {int(time.monotonic() - self.started)} 秒")
+            logging.info("%s：%s", result.title, result.summary())
+        else:
+            self.progress_var.set("")
+        if self.closing:
+            self.destroy()
+            return
+        if not self.cleanup_blocked:
+            self.set_app_state(AppState.IDLE)
+        if result is not None:
+            self._show_result(result)
+
+    def _show_result(self, result):
+        message = result.summary() or result.title
+        if len(message) > 950:
+            message = message[:950] + "\n…詳見本機日誌"
+        if result.work.is_dir():
+            message += f"\n\n工作位置：{result.work}\n可從「檔案」開啟本次工作位置。"
+        if result.counts["待核對"]:
+            message += "\n請保留現場，依 pending.json 核對兩側大小與 SHA-256；不要覆蓋既有書籍。"
+        notify = messagebox.showinfo if result.title in ("全部完成", "無須更新") else messagebox.showwarning
+        notify(result.title, message)
+
 
     def _apply_info_to_ui(self, info: NovelInfo):
         self._set_info_field(self.title_text, f"書名：{info.title}")
@@ -972,17 +1228,31 @@ class Application(tk.Tk):
 
         self._save_to_history(info.url, info.title)
 
+    def _clear_cover_source(self):
+        if self._cover_timer is not None:
+            self.after_cancel(self._cover_timer)
+            self._cover_timer = None
+        self._cover_source = None
+
     def _apply_cover_to_ui(self, image, error=None):
+        self._clear_cover_source()
+        self._cover_source = image
         self._cover_error = error
-        if image is not None:
+        self._draw_cover()
+
+    def _draw_cover(self):
+        self._cover_timer = None
+        if self._cover_source is not None:
             try:
+                image = ImageOps.contain(self._cover_source, self.cover_size, Image.Resampling.LANCZOS)
                 photo = ImageTk.PhotoImage(image, master=self)
-                self.cover_label.config(image=photo, text="", width=200, height=280)
+                self.cover_label.config(image=photo, text="", width=0, height=0)
                 self.cover_label.image = photo
                 self._cover_error = None
                 return
             except Exception as e:
                 logging.warning("封面顯示失敗: %s", e)
+                self._cover_source = None
                 self._cover_error = "封面顯示失敗，請重新載入資訊"
         self._cover_error = self._cover_error or "未提供封面圖片"
         self.cover_label.config(image='', text=self._cover_error, width=28, height=14)
@@ -998,314 +1268,27 @@ class Application(tk.Tk):
         for item in self.vol_tree_id.get_children(): self.vol_tree_id.delete(item)
         for item in self.vol_tree_name.get_children(): self.vol_tree_name.delete(item)
         
-        f = tkfont.Font(family="Microsoft JhengHei", size=9)
-        max_w = 330
-        for v_id, v_name in vols:
-            w = f.measure(v_name)
-            if w > max_w: max_w = w
-        
-        self.vol_tree_name.column("name", width=(max_w + 20 if max_w > 330 else 330), stretch=(max_w <= 330))
+        content = max((self.volume_font.measure(name) for _, name in vols), default=0)
+        column_width = max(self.px(100), content + self.px(16))
+        self.vol_tree_name.column("name", width=max(column_width, self.px(260)),
+                                  minwidth=column_width, stretch=True)
         for v_id, v_name in vols:
             self.vol_tree_id.insert("", "end", values=(v_id,))
             self.vol_tree_name.insert("", "end", values=(v_name,))
 
-    def _handle_fetch_error(self, error: Exception):
+    def _handle_fetch_error(self, error: str):
         self.reset_info_labels()
         self._set_info_field(self.title_text, "書名：載入失敗")
         self.status_label.config(text=str(error), foreground="red")
         self.cover_label.config(image='', text="[ 圖片載入失敗 ]", width=28, height=14)
 
+    def _request_cancel(self):
+        self.job.cancel.set()
+        self.stage = "正在取消並等待收尾"
+        self.start_btn.config(state="disabled", text="正在取消…")
+
     def cancel_download(self):
-        if messagebox.askyesno("取消確認", "確定要終止目前的下載與轉換程序嗎？"):
-            self.cancel_event.set()
-            logging.warning("使用者觸發取消程序...")
-            if self.current_process:
-                try:
-                    self.current_process.kill()
-                    logging.info("已終止下載器進程。")
-                except Exception as e:
-                    logging.error(f"終止進程時發生錯誤: {e}")
-            self.start_btn.config(state="disabled", text="正在取消...")
-
-    def start_process(self):
-        if self.app_state == AppState.CHECKING:
-            messagebox.showinfo("提示", "正在獲取小說資訊中，請稍候再點擊下載。")
+        if not self.job or self.job.cancel.is_set() or self.confirming:
             return
-            
-        url_input = self.url_var.get().strip()
-        if not url_input or url_input == self.placeholder:
-            messagebox.showwarning("警告", "請輸入小說網址或數字 ID！")
-            return
-            
-        url = f"https://tw.linovelib.com/novel/{url_input}.html" if url_input.isdigit() else url_input
-
-        if not url_input.isdigit() and not VALID_URL_PATTERN.match(url_input):
-            messagebox.showwarning(
-                "網址格式錯誤",
-                "請輸入有效的嗶哩輕小說網址或純數字 ID。\n\n"
-                "有效格式範例：\n"
-                "  · https://tw.linovelib.com/novel/2.html\n"
-                "  · 2"
-            )
-            return
-
-        self.url_var.set(url)
-        self.entry_url.icursor("end")
-        self.entry_url.xview_moveto(1.0)
-        self.entry_url.configure(foreground="black")
-            
-        if not self.last_checked_url:
-            logging.info("尚未載入資訊，自動執行資訊檢查並下載...")
-            self.check_novel_info(auto_start=True)
-            return
-            
-        if self.last_checked_url != url:
-            if not messagebox.askyesno("提示", "偵測到輸入網址與目前預覽資訊不符。\n\n建議先點擊『檢查並載入資訊』以確認小說內容。\n是否仍要直接開始下載？"):
-                return
-            logging.info("使用者選擇直接下載，同步更新預覽資訊...")
-            self.check_novel_info(auto_start=False)
-            
-        o1 = '0' if self.vol_mode_var.get() == "all" else self.vol_specific_var.get().strip()
-        if self.vol_mode_var.get() != "all" and not o1:
-            messagebox.showwarning("警告", "您勾選了指定範圍，請輸入範圍數字！")
-            return
-                
-        o2 = '1' if self.merge_var.get() else '2'
-        o3 = '1' if self.title_var.get() else '2'
-        
-        self.set_app_state(AppState.DOWNLOADING)
-        self.cancel_event.clear()
-        
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-        
-        threading.Thread(target=self._thread_run_main_logic, args=(url, o1, o2, o3), daemon=True).start()
-
-    def _thread_run_main_logic(self, url, o1, o2, o3):
-        start_time = time.time()
-        self._abort_reason = None
-        try:
-            summary = self._main_logic(url, o1, o2, o3)
-            elapsed = int(time.time() - start_time)
-            mins, secs = divmod(elapsed, 60)
-            
-            if self.cancel_event.is_set():
-                self.after(0, lambda: self.progress_var.set("狀態: 程序已由使用者取消"))
-                self.after(0, lambda: messagebox.showwarning("已取消", "程序已終止。"))
-            elif self._abort_reason == "stall":
-                self.after(0, lambda: self.progress_var.set("狀態: 下載停滯，已終止"))
-                self.after(0, lambda: messagebox.showwarning("下載停滯",
-                    f"下載已停滯（{STALL_TIMEOUT_SECONDS // 60} 分鐘無回應），可能是網路中斷或伺服器無回應。\n\n請檢查網路後再試一次。"))
-            elif self._abort_reason == "timeout":
-                self.after(0, lambda: self.progress_var.set("狀態: 下載超時，已終止"))
-                self.after(0, lambda: messagebox.showwarning("下載超時",
-                    f"下載超過 {DOWNLOAD_TIMEOUT_SECONDS // 3600} 小時上限，已強制終止。"))
-            elif self._abort_reason == "network":
-                self.after(0, lambda: self.progress_var.set("狀態: 無法連線到伺服器"))
-                self.after(0, lambda: messagebox.showerror("網路連線失敗",
-                    "無法連線到下載伺服器 www.bilinovel.com，下載已中止。\n\n"
-                    "可能是你的網路或 DNS 連不到這個網域。可以嘗試改公用 DNS 或開 VPN 後再試。\n\n"
-                    "詳細紀錄見 log 資料夾。"))
-            elif self._abort_reason == "error":
-                self.after(0, lambda: self.progress_var.set("狀態: 下載器異常結束"))
-                self.after(0, lambda: messagebox.showerror("下載失敗",
-                    "下載器異常結束，請稍後再試。\n\n若持續發生，可查看 log 資料夾的紀錄。"))
-            else:
-                self.after(0, lambda: self.progress_var.set("狀態: 下載完成"))
-                epub_info = f"共 {summary['epub_count']} 個 EPUB 檔案" if summary and summary.get('epub_count') else "請查閱下載資料夾"
-                time_info = f"{mins} 分 {secs} 秒" if mins > 0 else f"{secs} 秒"
-                folder_name = summary.get('folder_name', '未知') if summary else '未知'
-                self.after(0, lambda: messagebox.showinfo(
-                    "完成",
-                    f"小說下載與轉換程序已全部完成！\n\n"
-                    f"書名：{folder_name}\n"
-                    f"結果：{epub_info}\n"
-                    f"耗時：{time_info}"
-                ))
-        except Exception as e:
-            if not self.cancel_event.is_set():
-                logging.error(f"發生錯誤: {e}", exc_info=True)
-                self.after(0, lambda: self.progress_var.set("狀態: 發生錯誤"))
-                title, msg = classify_error(e)
-                self.after(0, lambda t=title, m=msg: messagebox.showerror(t, m))
-        finally:
-            self.current_process = None
-            self.after(0, lambda: self.set_app_state(AppState.IDLE))
-
-    def _tail_log_file(self, log_path: Path, stop_event=None):
-        """持續讀取下載器 log 檔並顯示到 UI，直到下載結束或取消"""
-        # 等待 log 檔出現（最多 10 秒）
-        for _ in range(20):
-            if stop_event is not None and stop_event.is_set():
-                return
-            if log_path.exists():
-                break
-            time.sleep(0.5)
-        else:
-            return  # log 檔沒出現就放棄
-
-        try:
-            with open(log_path, 'r', encoding='utf-8', errors='ignore') as f:
-                # 本次新建的 log 從頭讀，避免漏掉快速寫入的初始與完成訊息
-                while not self.cancel_event.is_set():
-                    if stop_event is not None and stop_event.is_set():
-                        break
-                    # 如果 process 已結束，再讀一次把剩餘內容清空
-                    process_done = (self.current_process is None or
-                                    self.current_process.poll() is not None)
-                    line = f.readline()
-                    if line:
-                        stripped = line.strip()
-                        if stripped:
-                            self.last_activity_time = time.time()
-                            self._update_progress_from_line(stripped)
-                            # 用 after(0, ...) 確保 UI 更新在主執行緒
-                            self.after(0, lambda l=stripped: logging.info(f"[下載器] {l}"))
-                    else:
-                        if process_done:
-                            break
-                        time.sleep(0.3)
-        except Exception as e:
-            logging.warning(f"讀取下載器 log 時發生錯誤: {e}")
-
-    def _classify_packer_failure(self, log_path: Path) -> str:
-        """讀下載器 log 判斷失敗型態：網路／DNS 問題回 'network'，其餘回 'error'。"""
-        try:
-            log_text = log_path.read_text(encoding='utf-8', errors='ignore')
-        except OSError:
-            return "error"
-        return "network" if packer_log_is_network_error(log_text) else "error"
-
-    def _run_downloader_process(self, exe_path: Path, url: str, o1: str, o2: str, o3: str, cwd: str) -> bool:
-        logging.info("正在啟動下載器...")
-        log_path = Path(cwd) / 'bili_novel.log'
-        tail_stop = threading.Event()
-        tail_thread = None
-        succeeded = False
-
-        def started(process):
-            nonlocal tail_thread
-            self.current_process = process
-            tail_thread = threading.Thread(target=self._tail_log_file,
-                                           args=(log_path, tail_stop), daemon=True)
-            tail_thread.start()
-
-        def tick(elapsed):
-            hrs, rem = divmod(int(elapsed), 3600)
-            mins, secs = divmod(rem, 60)
-            text = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs else f"{mins:02d}:{secs:02d}"
-            self._pg_elapsed_str = text
-            if not self._pg_active:
-                self.after(0, lambda t=text: self.progress_var.set(f"狀態: 下載中...   (已耗時 {t})  "))
-
-        try:
-            result = run_interactive_packer(
-                exe_path, url, o1, o2, o3, cwd, self.cancel_event,
-                on_process=started, on_line=lambda line: logging.info("[核心] %s", line),
-                on_tick=tick, timeout_seconds=DOWNLOAD_TIMEOUT_SECONDS,
-                stall_seconds=STALL_TIMEOUT_SECONDS)
-            succeeded = result.success
-            if succeeded:
-                logging.info("核心工作已完成並結束，已驗證 %s 個 EPUB。", len(result.output_files))
-                self._pg_complete = True
-                self.after(0, lambda: self.progress_var.set("狀態: 下載完成，進行後續轉換..."))
-                return True
-            logging.error("核心工作失敗 [%s]: %s", result.reason, result.message)
-            if not self.cancel_event.is_set():
-                self._abort_reason = (result.reason if result.reason in ('stall', 'timeout')
-                                      else self._classify_packer_failure(log_path))
-            return False
-        except Exception as e:
-            if not self.cancel_event.is_set():
-                logging.exception("執行下載器錯誤: %s", e)
-                self._abort_reason = "error"
-            return False
-        finally:
-            if tail_thread:
-                tail_thread.join(timeout=1)
-                tail_stop.set()
-                tail_thread.join(timeout=1)
-            self.current_process = None
-            # 成功的核心 log 仍由 _main_logic 封存；失敗與取消也保留診斷
-            try:
-                log_dir = get_base_path() / 'log'
-                log_dir.mkdir(exist_ok=True)
-                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-                names = ['packer_console.log'] + ([] if succeeded else ['bili_novel.log'])
-                for name in names:
-                    source = Path(cwd) / name
-                    if source.exists():
-                        shutil.copy2(source, log_dir / f'{timestamp}_{name}')
-            except OSError as e:
-                logging.warning("保存核心診斷失敗: %s", e)
-
-    def _main_logic(self, url, o1, o2, o3):
-        base_path = get_base_path()
-        exe_path = find_downloader_exe(base_path)
-        if not exe_path:
-            logging.error("在 tools 目錄下找不到 bili_novel_packer 執行檔！")
-            raise FileNotFoundError("找不到下載器執行檔")
-
-        log_dir = base_path / 'log'
-        log_dir.mkdir(exist_ok=True)
-        temp_dir = base_path / 'temp'
-        temp_dir.mkdir(parents=True, exist_ok=True)
-
-        # 清理上次異常殘留的下載器，須在 clear_temp_directory 之前，先釋放 temp/ 的檔案鎖才能成功清空
-        cleanup_orphaned_packer(temp_dir, exe_path)
-
-        clear_temp_directory(temp_dir)
-        
-        if self.cancel_event.is_set(): return
-
-        before_snapshot = {x for x in temp_dir.iterdir() if x.is_dir()}
-
-        if self._run_downloader_process(exe_path, url, o1, o2, o3, cwd=str(temp_dir)):
-            if self.cancel_event.is_set(): return
-            
-            log_file = temp_dir / 'bili_novel.log'
-            packer_log_text = ""
-            if log_file.exists():
-                try:
-                    packer_log_text = log_file.read_text(encoding='utf-8', errors='ignore')
-                except OSError:
-                    pass
-                for i in range(5):
-                    try:
-                        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-                        target_log = log_dir / f'bili_novel_{timestamp}.log'
-                        shutil.move(str(log_file), str(target_log))
-                        logging.info(f"下載器 Log 已儲存為: {target_log.name}")
-                        break
-                    except Exception as e:
-                        if i == 4: logging.warning(f"移動 log 檔失敗: {e}")
-                        time.sleep(1)
-                    
-            after_snapshot = {x for x in temp_dir.iterdir() if x.is_dir()}
-            new_folders = [x for x in (after_snapshot - before_snapshot) if x.name not in {'.ipynb_checkpoints'}]
-            
-            if new_folders:
-                if len(new_folders) > 1:
-                    logging.warning(f"偵測到 {len(new_folders)} 個新資料夾，將全部處理：{[f.name for f in new_folders]}")
-                trad_dir = base_path / DIR_DOWNLOADS / DIR_TRAD
-                total_epub = 0
-                for new_folder in new_folders:
-                    logging.info(f"偵測到新下載資料夾: {new_folder.name}")
-                    process_downloaded_folder(new_folder, base_path)
-                    if trad_dir.exists():
-                        result_folder = trad_dir / sanitize_filename(S2TW_CONVERTER.convert(new_folder.name))
-                        if result_folder.exists():
-                            total_epub += len(list(result_folder.glob('*.epub')))
-                folder_name = "、".join(S2TW_CONVERTER.convert(f.name) for f in new_folders)
-                return {'epub_count': total_epub, 'folder_name': folder_name}
-            else:
-                logging.warning("下載器執行完畢，但未偵測到新資料夾產生。")
-                if packer_log_is_network_error(packer_log_text):
-                    self._abort_reason = "network"
-                    return {}
-                raise Exception("未偵測到下載檔案，下載可能已失敗 (請檢查日誌)。")
-        else:
-            if not self.cancel_event.is_set():
-                logging.error("下載失敗，終止後續處理。")
-        return {}
+        if self._confirm("取消確認", "取消目前工作？已開始入庫的配對會先完成。"):
+            self._request_cancel()

@@ -48,7 +48,7 @@ class PackerRunnerRegression(unittest.TestCase):
 
     def run_fixture(self, scenario="single", merge="2", title="1", *, fragment=False,
                     cancel_when_started=False, timeout_seconds=4, stall_seconds=3, legacy=False,
-                    version=None, unknown_prompt=False, unknown_boundary=False):
+                    version=None, unknown_prompt=False, unknown_boundary=False, **kwargs):
         commands, processes, process_callbacks, lines = [], [], [], []
         cancel = threading.Event()
         done = threading.Event()
@@ -98,7 +98,7 @@ class PackerRunnerRegression(unittest.TestCase):
                     "https://fixture.invalid/novel/1", "0", merge, title,
                     self.directory, cancel,
                     on_process=process_callbacks.append, on_line=lines.append,
-                    timeout_seconds=timeout_seconds, stall_seconds=stall_seconds,
+                    timeout_seconds=timeout_seconds, stall_seconds=stall_seconds, **kwargs,
                 )
             elapsed = time.monotonic() - before
             alive_at_return = [proc.pid for proc in processes if proc.poll() is None]
@@ -131,6 +131,10 @@ class PackerRunnerRegression(unittest.TestCase):
 
     def assert_success(self, result, events, count, title):
         self.assertTrue(result.success, result)
+        self.assertEqual(result.expected_outputs, count)
+        self.assertEqual(result.phase, "validation")
+        self.assertEqual(len(result.output_stats), count)
+        self.assertFalse((self.directory / 'packer.pid').exists())
         self.assertEqual(len(result.output_files), count, result)
         self.assertEqual(sum(event["event"] == "task_boundary" for event in events), 1)
         self.assertEqual(sum(event["event"] == "job_started" for event in events), 1)
@@ -138,9 +142,11 @@ class PackerRunnerRegression(unittest.TestCase):
         self.assertEqual(sum(event["event"] == "input" and event["kind"] == "url" for event in events), 1)
         observed = next(event for event in events if event["event"] == "job_started")
         self.assertEqual(observed["title"], title)
-        for item in result.output_files:
+        for item, stamp in zip(result.output_files, result.output_stats):
             path = Path(item)
             self.assertTrue(path.is_file(), path)
+            st = path.stat()
+            self.assertEqual(stamp, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
             self.assertIn(self.directory.resolve(), path.resolve().parents)
             with zipfile.ZipFile(path) as archive:
                 self.assertIsNone(archive.testzip())
@@ -180,6 +186,8 @@ class PackerRunnerRegression(unittest.TestCase):
         result, events, _ = self.run_fixture("error", merge="2")
         self.assertFalse(result.success, result)
         self.assertTrue(any(e["event"] == "fatal_error" for e in events))
+        self.assertIn("下載器回報執行錯誤", result.message)
+        self.assertEqual(result.output_files, [])
         self.assertEqual(len(list(self.directory.glob("FixtureBook/*.epub"))), 1,
                          "partial output must remain available for diagnosis")
         self.assertNotIn(result.reason, ("timeout", "stall", "cancelled"), result)
@@ -288,6 +296,77 @@ class PackerRunnerRegression(unittest.TestCase):
     def test_unknown_version_cancel_still_cleans_up(self):
         result, _, _ = self.run_fixture('hang', version='9.9.9', cancel_when_started=True)
         self.assertEqual(result.reason, 'cancelled')
+
+    def test_handshake_timeout_without_output(self):
+        result, _, _ = self.run_fixture("silent", startup_seconds=.45, job_id="a")
+        self.assertEqual((result.phase, result.reason, result.job_id), ("url", "startup", "a"))
+        self.assertIsNone(result.expected_outputs)
+
+    def test_handshake_timeout_with_noise(self):
+        result, _, _ = self.run_fixture("noise", startup_seconds=.45)
+        self.assertEqual(result.reason, "startup")
+
+    def test_description_and_preview(self):
+        result, events, _ = self.run_fixture("description", preview_titles=("測試卷一",),
+                                              fragment=True, job_id="book")
+        self.assert_success(result, events, 1, "1")
+        self.assertEqual(result.job_id, "book")
+        self.assertEqual(result.selected, [1])
+        self.assertEqual([e["kind"] for e in events if e["event"] == "input"],
+                         ["url", "volumes", "title"])
+
+    def test_core_version_mismatch_never_sends_url(self):
+        result, events, _ = self.run_fixture(version="0.2.52", expected_version="0.2.50", fragment=True)
+        self.assertFalse(result.success)
+        self.assertIn("版本", result.message)
+        self.assertEqual(result.phase, "url")
+        self.assertFalse(any(e["event"] == "input" for e in events))
+
+    def test_matching_manual_version_retains_interactive_profile(self):
+        result, events, _ = self.run_fixture(version="0.3.0-alpha", expected_version="0.3.0-alpha")
+        self.assert_success(result, events, 1, "1")
+
+    def test_preview_mismatch_sends_no_selection(self):
+        result, events, _ = self.run_fixture(preview_titles=("其他卷",))
+        self.assertFalse(result.success)
+        self.assertEqual(result.phase, "volumes")
+        self.assertIn("預覽", result.message)
+        self.assertEqual([e["kind"] for e in events if e["event"] == "input"], ["url"])
+
+    def test_partial_three_volume_batch_never_handed_off(self):
+        records = []
+        result, _, _ = self.run_fixture("partial", on_progress=lambda n, count: records.append((n, count)))
+        self.assertFalse(result.success)
+        self.assertEqual(result.selected, [1, 2, 3])
+        self.assertEqual(result.expected_outputs, 3)
+        self.assertEqual(records, [(0, 3), (1, 3), (2, 3)])
+        self.assertEqual((result.output_files, result.output_stats), ([], []))
+        self.assertEqual(len(list(self.directory.glob("FixtureBook/*.epub"))), 2)
+
+    def test_reported_missing_file_is_validation_failure(self):
+        result, _, _ = self.run_fixture("missing")
+        self.assertFalse(result.success)
+        self.assertEqual((result.phase, result.expected_outputs), ("validation", 1))
+        self.assertEqual(result.output_files, [])
+
+    def test_changed_file_during_validation_is_not_handed_off(self):
+        def mutate(path, _cancel):
+            path.write_bytes(b"changed")
+
+        with patch.object(packer, "_validate_epub", side_effect=mutate):
+            result, _, _ = self.run_fixture()
+        self.assertEqual((result.phase, result.output_files), ("validation", []))
+        self.assertIn("變更", result.message)
+
+    def test_cancel_during_validation_rejects_batch(self):
+        def cancel_validation(path, cancel):
+            cancel.set()
+            raise InterruptedError("cancelled")
+
+        with patch.object(packer, "_validate_epub", side_effect=cancel_validation):
+            result, _, _ = self.run_fixture()
+        self.assertEqual((result.phase, result.reason), ("validation", "cancelled"))
+        self.assertEqual(result.output_files, [])
 
 
 if __name__ == "__main__":

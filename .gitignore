@@ -11,10 +11,14 @@ BiliNovelDownloader-*/
 
 # Download temp files and results
 downloads/
+.bnd-work/
 temp/
 log/
 *.log
 history.json
+history.json.*
+kernel-trust.json
+kernel-trust.json.*
 
 # Core downloader executable (downloaded by user or provided in Releases)
 tools/*.exe

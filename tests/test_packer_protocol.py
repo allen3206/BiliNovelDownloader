@@ -1,4 +1,5 @@
 """純協定解析測試，不啟動子程序、不連網，也不寫入檔案。"""
+import codecs
 import unittest
 from pathlib import Path
 
@@ -109,6 +110,15 @@ class PackerProtocolTests(unittest.TestCase):
         with self.assertRaises(PackerProtocolError):
             protocol.feed("请输入链接(多个链接使用空格隔开):")
 
+    def test_052_recognized_but_still_checks_prompts(self):
+        for version in ("0.2.52", "v0.2.52"):
+            with self.subTest(version=version), self.assertNoLogs(level="WARNING"):
+                protocol = self.protocol(version=version)
+                self.assertEqual(protocol.profile, "0.2.50")
+                self.start_single(protocol)
+                with self.assertRaises(PackerProtocolError):
+                    protocol.feed("是否改成其他格式?\n")
+
     def test_unknown_version_warns_once_and_uses_current_format(self):
         with self.assertLogs(level="WARNING") as logs:
             protocol = self.protocol(version="9.9.9-test")
@@ -143,8 +153,113 @@ class PackerProtocolTests(unittest.TestCase):
 
     def test_unknown_prompt_never_gets_an_answer(self):
         protocol = self.protocol(version="9.9.9")
+        self.assertEqual(protocol.feed("请选择输出格式:"), [])
+        self.assertTrue(protocol.pending_question)  # runner 有時限，不能先誤判分塊的書名
+        self.assertEqual(protocol.feed("這裡是簡介\n"), [])
+        self.assertFalse(protocol.pending_question)
+        self.select(protocol)
         with self.assertRaisesRegex(PackerProtocolError, "未知互動提示"):
-            protocol.feed("请选择输出格式:")
+            protocol.feed("请选择输出格式:\n")
+
+    def test_description_questions_and_numbered_lines_before_real_menu(self):
+        protocol = self.protocol(volumes="0")
+        for line in ("是否是你？", "是否在每章开头添加章节标题?", "是否合并选择的分卷为一个文件?"):
+            self.assertEqual(protocol.feed(line), [])
+            self.assertEqual(protocol.feed("\n"), [])
+        self.assertEqual(protocol.feed("[1] 角色簡介\n[2] 說明\n\n[ 1] 甲\n[ 2] 乙\n-----\n"), [])
+        self.assertEqual(protocol.menu, {})
+        self.assertEqual(protocol.feed("[ 0] 选择全部\n请选择要下载的分卷:"), ["1,2"])
+        self.assertEqual(protocol.menu, {1: "甲", 2: "乙"})
+
+    def test_ambiguous_question_with_newline_still_has_deadline(self):
+        protocol = self.protocol()
+        self.assertEqual(protocol.feed("是否额外转换？\r\n"), [])
+        self.assertTrue(protocol.pending_question)
+        self.assertEqual(protocol.feed("這是書名\n"), [])
+        self.assertFalse(protocol.pending_question)
+
+    def test_preview_with_no_volume_heading_still_checks_count(self):
+        protocol = self.protocol()
+        protocol.preview_count = 1
+        with self.assertRaisesRegex(PackerProtocolError, "分卷數量"):
+            protocol.feed("[1] 第一卷\n[2] 第二卷\n[0] 选择全部\n请选择要下载的分卷:")
+
+    def test_malformed_or_ambiguous_menus_rejected(self):
+        for menu in ("[1] 甲\n[1] 乙", "[1] 甲\n[3] 乙", "[1] 甲\n[0] 选择全部\n[1] 乙",
+                     "[1] 甲\n[0] 取消", "[0] 选择全部", "[9999999999999999999] 乙",
+                     "[1] 甲\n-----\n[2] 乙", "[1] 甲\n[2] "):
+            with self.subTest(menu=menu), self.assertRaises(PackerProtocolError):
+                self.protocol().feed(menu + "\n[0] 选择全部\n请选择要下载的分卷:")
+        with self.assertRaises(PackerProtocolError):
+            _selected_indices("0", {1: "a", 10**12: "b"})
+
+    def test_preview_title_mismatch_before_selection(self):
+        protocol = self.protocol()
+        protocol.preview_titles = ("卷二", "卷一,特別篇")
+        with self.assertRaisesRegex(PackerProtocolError, "預覽"):
+            self.select(protocol)
+        self.assertFalse(protocol.selected)
+        self.assertIsNone(protocol.expected_outputs)
+
+    def test_large_menus_never_write_unbounded_pipe_answer(self):
+        menu = "".join(f"[{n}] 卷{n}\n" for n in range(1, 1501)) + "[0] 选择全部\n请选择要下载的分卷:"
+        protocol = self.protocol(volumes="0")
+        self.assertEqual(protocol.feed(menu), ["0"])
+        self.assertEqual(protocol.expected_outputs, 1500)
+        with self.assertRaisesRegex(PackerProtocolError, "指定分卷過多"):
+            self.protocol(volumes="2-1500").feed(menu)
+
+    def test_volume_and_file_signals_are_distinct_and_deduplicated(self):
+        files, volumes = [], []
+        protocol = self.protocol(volumes="0", merge="1")
+        protocol.on_progress = lambda k, n: files.append((k, n))
+        protocol.on_volume = lambda k, n: volumes.append((k, n))
+        self.select(protocol)
+        protocol.feed("是否合并选择的分卷为一个文件?\n是否在每章开头添加章节标题?\n")
+        protocol.feed("正在处理: 卷一,特别篇\n正在处理: 卷一,特别篇\n正在处理: 卷二\n")
+        self.complete(protocol)
+        protocol.feed("EPUB file: test.epub\n")
+        self.assertEqual(files, [(0, 1), (1, 1)])
+        self.assertEqual(volumes, [(1, 2), (2, 2)])
+
+    def test_oversized_or_extra_output_and_fatal_after_boundary_rejected(self):
+        protocol = self.protocol()
+        with self.assertRaises(PackerProtocolError):
+            protocol.feed("a" * 65537)
+        for extra in ("运行出错.(0.2.50)", "打包完成: extra.epub"):
+            protocol = self.protocol()
+            self.start_single(protocol)
+            self.complete(protocol)
+            with self.subTest(extra=extra), self.assertRaises(PackerProtocolError):
+                protocol.feed("请输入链接(多个链接使用空格隔开):\n" + extra + "\n")
+
+    def test_three_core_protocol_matrix_byte_split(self):
+        for version in ("0.2.50", "0.2.52", "0.3.0-alpha"):
+            for volumes, merge, expected, failure in (
+                    ("1", "2", 1, ""), ("0", "2", 2, ""), ("0", "1", 1, ""),
+                    ("0", "2", 2, "partial"), ("1", "2", 1, "fatal")):
+                with self.subTest(version=version, volumes=volumes, merge=merge, failure=failure):
+                    protocol = self.protocol(version=version, volumes=volumes, merge=merge)
+                    data = "[ 1] 第一卷\n[ 2] 第二卷\n---------------\n[ 0] 选择全部\n请选择要下载的分卷: \n"
+                    if volumes == "0":
+                        data += "是否合并选择的分卷为一个文件? \n"
+                    data += "是否在每章开头添加章节标题? \n打包完成: a.epub\n"
+                    if expected == 2 and not failure:
+                        data += "打包完成: b.epub\n"
+                    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+                    replies = []
+                    for byte in data.encode("utf-8"):
+                        replies.extend(protocol.feed(decoder.decode(bytes([byte]))))
+                    self.assertEqual(decoder.decode(b"", final=True), "")
+                    self.assertEqual(replies, (["1,2", merge] if volumes == "0" else ["1"]) + ["1"])
+                    self.assertEqual(protocol.expected_outputs, expected)
+                    tail = "请输入链接(多个链接使用空格隔开):"
+                    if failure:
+                        with self.assertRaises(PackerProtocolError):
+                            protocol.feed(f"运行出错.({version})\n" if failure == "fatal" else tail)
+                    else:
+                        protocol.feed(tail)
+                        self.assertEqual(protocol.boundary, "idle")
 
     def test_unknown_version_error_after_output_is_failure(self):
         protocol = self.protocol(version="9.9.9")

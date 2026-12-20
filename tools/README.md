@@ -1,19 +1,18 @@
 # 核心下載器目錄
 
-此資料夾為 `BiliNovelDownloader` 呼叫下載器 `bili_novel_packer.exe` 的工作目錄。
+發行包已附一個 Windows x64 CLI。請讓 `tools` 與主程式位於同一層，只放一個執行檔。建議保留隨附版本；如需試用上游新版，先把舊版備份至其他目錄。
 
-下載器已附在此資料夾內。請保持 `tools` 資料夾與 `BiliNovelDownloader.exe` 在同一層目錄，且勿移動或刪除其中的 `.exe`。
+* 支援的檔名形式為 `bili_novel_packer-版本-x86_64-windows.exe` 或 `bili_novel_packer-版本-x86_64-windows-cli.exe`，版本如 `0.2.52`、`0.3.0-alpha`。請勿改名。多顆、TUI、錯誤平台、停用版、清單內版本的檔名或雜湊不符仍會擋下。
+* 候選及清單外的新版都會在開始下載前要求確認。請先從可信來源核對檔案，確認後才會執行。執行時若核心回報的版本與檔名不一致，會在送出書籍網址前停止。相容性未驗收，若失敗請換回備份。
+* 「記住這個核心」僅將最近一次選擇的 SHA-256 存在主程式旁的 `kernel-trust.json`，不隨發行包提供，也不會放寬打包檢查。可從「檔案」選單清除。啟動與查詢書籍不會執行核心。
 
-### 自行 clone 原始碼
+## 自行 clone 原始碼
 
-由於 `bili_novel_packer.exe` 檔案較大且可能會較頻繁更新，因此 **此執行檔不會被包含在原始碼的 GitHub 儲存庫中**。若您 clone 了本專案並希望在本地端直接執行 `BiliNovelDownloader.py`：
+Git 不包含核心執行檔。本版核准的核心為 [bili_novel_packer v0.2.52](https://github.com/Montaro2017/bili_novel_packer/releases/tag/v0.2.52) 的 Windows x64 CLI。請將下列附件放入此目錄：
 
-1. 請前往 [bili_novel_packer v0.2.50](https://github.com/Montaro2017/bili_novel_packer/releases/tag/v0.2.50) 下載 `bili_novel_packer-0.2.50-x86_64-windows.exe`。
-2. 將下載的 `.exe` 檔案放入此 `tools/` 資料夾內；舊核心請先備份到其他目錄，這裡只保留一個核心執行檔。
-3. 執行主程式，它會自動掃描此資料夾並找到該下載器。
+* 檔名：`bili_novel_packer-0.2.52-x86_64-windows.exe`
+* SHA-256：`5d4f482789afb8a83007cf7558e563fd74c981b1c453f1038eddeb4b67c5ba6f`
 
-本版已實測核心下載器 0.2.50，並保留 0.2.44 的互動流程處理，但未重新驗證其實際下載功能。不建議未備份就替換核心；使用未驗證版本時，程式會在執行日誌提醒，並依實際互動格式嘗試執行，而非僅因版本號不同就停止。若提問、順序或完成訊號不相容，程式會停止並保留診斷；成品仍須通過檢查才會進入繁體轉換。這不代表保證相容所有新版核心。
+可在專案根目錄用 PowerShell 執行 `Get-FileHash -Algorithm SHA256 tools/*.exe` 交叉核對。主程式與封裝使用專案根目錄的 `kernels.json`；發行包將它內嵌於主程式，不使用放進 `tools` 的自訂清單。保留舊協定的測試並不表示舊版或上游新版本已通過驗收。
 
-*(注意：此資料夾內的 `.exe` 檔案已被 `.gitignore` 忽略，不會被 commit 到版本控制中。)*
-
-下載器為第三方開源工具（MIT 授權），授權全文見本資料夾的 `LICENSE-bili_novel_packer.txt`。
+核心為第三方開源工具（MIT 授權），授權全文見本目錄的 `LICENSE-bili_novel_packer.txt`。

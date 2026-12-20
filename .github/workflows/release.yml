@@ -5,67 +5,114 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
-env:
-  PACKER_VERSION: "0.2.50"   # 內附的核心下載器版本；換版改這一行
-
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   build:
+    needs: tests
     runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      zip: ${{ steps.build.outputs.zip }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+      kernel: ${{ steps.build.outputs.kernel }}
+    env:
+      PYTHONUTF8: '1'
+      APP_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: 驗證 tag 與 version.txt 一致
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          $v = (Get-Content version.txt -TotalCount 1).Trim()
-          if ($v -ne '${{ github.ref_name }}') {
-            Write-Error "version.txt（$v）與 tag（${{ github.ref_name }}）不一致"
-            exit 1
-          }
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13.17'
-
-      - name: 安裝依賴
+          architecture: x64
+      - name: 安裝發行鎖定依賴
         run: |
           python -m pip install pip==26.3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install --require-hashes -r packaging/requirements-release.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
-
-      - name: 下載核心下載器
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 驗證標籤、下載指定 CLI、核對 SHA、封裝與重驗
+        id: build
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "v${{ env.PACKER_VERSION }}" --repo Montaro2017/bili_novel_packer --pattern "*x86_64-windows.exe" --dir tools
-          Get-ChildItem tools
+          $argsForInfo = @()
+          $argsForBuild = @{}
+          if ($env:APP_TAG) {
+            $argsForInfo += "--tag=$env:APP_TAG"
+            $argsForBuild.Tag = $env:APP_TAG
+          }
+          $raw = python -B packaging/release_check.py @argsForInfo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = $raw | ConvertFrom-Json
+          $kernel = $info.kernel
+          gh release download $kernel.tag --repo Montaro2017/bili_novel_packer --pattern $kernel.filename --dir tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath (Join-Path tools $kernel.filename) -Algorithm SHA256).Hash
+          if ($hash -ne $kernel.sha256) { throw '下載的核心 SHA-256 不符' }
 
-      - name: 建置與打包
-        run: ./packaging/build_release.ps1
-
-      - name: 取得產物名稱
-        id: out
-        run: |
-          $v = (Get-Content version.txt -TotalCount 1).Trim()
-          "zip=BiliNovelDownloader-$v-windows-x64.zip" >> $env:GITHUB_OUTPUT
-
-      - name: 上傳測試 artifact（非 tag 觸發）
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: actions/upload-artifact@v4
+          ./packaging/build_release.ps1 @argsForBuild
+          "zip=$($info.zip)" >> $env:GITHUB_OUTPUT
+          "kernel=$($kernel.tag)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
         with:
-          name: test-build
-          path: ${{ steps.out.outputs.zip }}
+          name: verified-windows-x64
+          path: ${{ steps.build.outputs.zip }}
+          if-no-files-found: error
 
-      - name: 建立 draft release（tag 觸發）
-        if: startsWith(github.ref, 'refs/tags/v')
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/release-notes
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-windows-x64
+          path: verified
+      - name: 只交付已驗收的同一個 ZIP，不重新建置
         env:
+          APP_TAG: ${{ github.ref_name }}
+          ZIP: ${{ needs.build.outputs.zip }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" "${{ steps.out.outputs.zip }}" `
-            --draft --title "${{ github.ref_name }}" `
-            --notes "（draft：發佈前貼上 release-description 的內容）內含核心下載器 bili_novel_packer v${{ env.PACKER_VERSION }}（MIT, Montaro2017）"
+          if ($env:APP_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or
+              $env:ZIP -cne "BiliNovelDownloader-$env:APP_TAG-windows-x64.zip") { throw '標籤或檔名不符' }
+          $files = @(Get-ChildItem -LiteralPath verified -Force)
+          if ($files.Count -ne 1 -or $files[0].PSIsContainer -or $files[0].Name -cne $env:ZIP) { throw '附件清單不符' }
+          $path = $files[0].FullName
+          if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $env:SHA256) { throw '跨工作 SHA-256 不符' }
+          $title = "$env:APP_TAG 更新內容"
+          $notes = ".github/release-notes/$env:APP_TAG.md"
+          $body = (Get-Content -LiteralPath $notes -Raw -Encoding utf8).Replace("`r", "").Trim()
+          if (-not $body) { throw '缺少發版說明' }
+          gh release create $env:APP_TAG $path --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title $title --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $raw = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $draft = @($raw | ConvertFrom-Json | Where-Object { $_.tag_name -ceq $env:APP_TAG })
+          if ($draft.Count -ne 1 -or $draft[0].draft -ne $true -or $draft[0].published_at -or
+              $draft[0].name -cne $title -or $draft[0].body.Replace("`r", "").Trim() -cne $body) {
+            throw '草稿狀態、標題或內文不符'
+          }
+          $assets = $draft[0].assets
+          if ($assets.Count -ne 1 -or $assets[0].name -cne $env:ZIP -or
+              $assets[0].state -ne 'uploaded' -or $assets[0].size -ne $files[0].Length -or
+              ($assets[0].digest -and $assets[0].digest -cne "sha256:$env:SHA256")) {
+            throw '草稿附件不符'
+          }
+          "已確認未發布的草稿：$title · $env:ZIP SHA-256: $env:SHA256" >> $env:GITHUB_STEP_SUMMARY

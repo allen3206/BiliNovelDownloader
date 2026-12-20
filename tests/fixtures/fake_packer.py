@@ -79,7 +79,7 @@ def make_epub(name, volumes, title_enabled):
 
 
 def selected_volumes(raw):
-    maximum = 2 if ARGS.scenario in ("multi", "error") else 1
+    maximum = {"multi": 2, "error": 2, "partial": 3}.get(ARGS.scenario, 1)
     if raw == "0":
         return list(range(1, maximum + 1))
     chosen = []
@@ -97,7 +97,9 @@ def selected_volumes(raw):
 def main():
     global ARGS
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=("single", "multi", "error", "invalid", "zero", "hang", "quietlog", "flood"), default="single")
+    parser.add_argument("--scenario", choices=("single", "multi", "error", "invalid", "zero",
+                                               "hang", "quietlog", "flood", "silent", "noise",
+                                               "description", "partial", "missing"), default="single")
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--version")
     parser.add_argument("--unknown-prompt", action="store_true")
@@ -106,6 +108,10 @@ def main():
     parser.add_argument("--between-volumes", type=float, default=0.4)
     ARGS = parser.parse_args()
     record("started", scenario=ARGS.scenario, fragmented=ARGS.fragment_prompts)
+    while ARGS.scenario in ("silent", "noise"):
+        if ARGS.scenario == "noise":
+            emit("boot...\n")
+        time.sleep(.04)
     version = ARGS.version or ("0.2.44" if ARGS.legacy else "0.2.50")
     if ARGS.legacy:
         PROMPTS['url'] = '请输入URL(支持哔哩轻小说&轻小说文库):\n'
@@ -123,7 +129,13 @@ def main():
             emit("请选择输出格式:")
             record("unknown_prompt_reply", value=sys.stdin.buffer.readline().decode("utf-8"))
             return
-        emit("[ 1] 测试卷一\n" + ("[ 2] 测试卷二\n" if ARGS.scenario in ("multi", "error") else "") + "[ 0] 选择全部\n")
+        if ARGS.scenario == "description":
+            emit("是否做了一个梦？")
+            time.sleep(.03)
+            emit("未完待续\n是否在每章开头添加章节标题?\n[1] 角色简介\n\n", True)
+        emit("[ 1] 测试卷一\n" + ("[ 2] 测试卷二\n" if ARGS.scenario in ("multi", "error", "partial") else "")
+             + ("[ 3] 测试卷三\n" if ARGS.scenario == "partial" else "")
+             + "-----------------\n[ 0] 选择全部\n")
         selection = ask("volumes")
         if selection is None:
             record("input_eof_before_job")
@@ -156,6 +168,10 @@ def main():
             if ARGS.scenario == "zero":
                 record("task_boundary", outcome="success_without_output")
                 continue
+            if ARGS.scenario == "missing":
+                log_line("打包完成: missing.epub")
+                record("task_boundary", outcome="missing_output")
+                continue
             if merge == "1":
                 if ARGS.scenario == "error":
                     raise RuntimeError("fixture download failed")
@@ -163,6 +179,8 @@ def main():
                 make_epub("FixtureBook-merged.epub", volumes, title == "1")
             else:
                 for index, volume in enumerate(volumes):
+                    if ARGS.scenario == "partial" and index == 2:
+                        break
                     if index:
                         time.sleep(ARGS.between_volumes)
                     if ARGS.scenario == "error" and index == 1:
@@ -178,9 +196,10 @@ def main():
                 record('legacy_final_enter', value=value.decode('utf-8'))
                 return
         except Exception as exc:
-            log_line(("运行出错，按回车键退出." if ARGS.legacy else "运行出错.") + "(" + version + ")")
+            # 一送出 fatal 提示，runner 就能合法終止假核心，故先落實測試證據。
             record("fatal_error", message=str(exc))
             record("task_boundary", outcome="failure")
+            log_line(("运行出错，按回车键退出." if ARGS.legacy else "运行出错.") + "(" + version + ")")
             if ARGS.legacy:
                 return  # upstream errors may also produce exit code zero
 

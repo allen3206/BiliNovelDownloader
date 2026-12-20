@@ -1,0 +1,38 @@
+[
+  {
+    "tag": "v0.2.50",
+    "platform": "windows",
+    "arch": "x86_64",
+    "interface": "cli",
+    "protocol": "interactive-0.2.50",
+    "filename": "bili_novel_packer-0.2.50-x86_64-windows.exe",
+    "sha256": "7ffd33cfa0dffabc41a07d1d86615f0972153dd9713ea84860da55f3cd320333",
+    "source": "https://github.com/Montaro2017/bili_novel_packer/releases/tag/v0.2.50",
+    "status": "candidate",
+    "verified_on": "2026-11-09"
+  },
+  {
+    "tag": "v0.2.52",
+    "platform": "windows",
+    "arch": "x86_64",
+    "interface": "cli",
+    "protocol": "interactive-0.2.50",
+    "filename": "bili_novel_packer-0.2.52-x86_64-windows.exe",
+    "sha256": "5d4f482789afb8a83007cf7558e563fd74c981b1c453f1038eddeb4b67c5ba6f",
+    "source": "https://github.com/Montaro2017/bili_novel_packer/releases/tag/v0.2.52",
+    "status": "approved",
+    "verified_on": "2026-12-20"
+  },
+  {
+    "tag": "v0.3.0-alpha",
+    "platform": "windows",
+    "arch": "x86_64",
+    "interface": "cli",
+    "protocol": "interactive-0.2.50",
+    "filename": "bili_novel_packer-0.3.0-alpha-x86_64-windows-cli.exe",
+    "sha256": "2cfc70e9276d199a20e0033395e37e3185dd3b47ca1166c35345c271f191bc54",
+    "source": "https://github.com/Montaro2017/bili_novel_packer/releases/tag/v0.3.0-alpha",
+    "status": "candidate",
+    "verified_on": null
+  }
+]

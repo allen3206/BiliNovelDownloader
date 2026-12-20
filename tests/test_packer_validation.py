@@ -1,4 +1,5 @@
 """Issue #2 的成品完整性與啟動前失敗處理測試。"""
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -7,6 +8,7 @@ from unittest.mock import patch
 import zipfile
 
 import packer
+from epub_sample import members
 
 
 class PackerValidationTests(unittest.TestCase):
@@ -15,12 +17,7 @@ class PackerValidationTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name)
         self.path = self.work / 'book.epub'
-        self.members = {
-            'mimetype': b'application/epub+zip',
-            'META-INF/container.xml': b'<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>',
-            'book.opf': b'<package><manifest><item id="chapter" href="chapter.xhtml"/></manifest><spine><itemref idref="chapter"/></spine></package>',
-            'chapter.xhtml': b'<html><body>unique-fixture-text</body></html>',
-        }
+        self.members = members(text="unique-fixture-text")
 
     def write_archive(self):
         with zipfile.ZipFile(self.path, 'w', compression=zipfile.ZIP_STORED) as archive:
@@ -51,25 +48,31 @@ class PackerValidationTests(unittest.TestCase):
             packer._validate_epub(self.path)
 
     def test_missing_opf_member_is_rejected(self):
-        del self.members['book.opf']
+        del self.members['OPS/book.opf']
         self.write_archive()
-        with self.assertRaises(KeyError):
+        with self.assertRaises(ValueError):
+            packer._validate_epub(self.path)
+
+    def test_missing_spine_file_is_rejected(self):
+        del self.members['OPS/章/这里.xhtml']
+        self.write_archive()
+        with self.assertRaises(ValueError):
             packer._validate_epub(self.path)
 
     def test_wrong_opf_root_is_rejected(self):
-        self.members['book.opf'] = b'<not-a-package/>'
+        self.members['OPS/book.opf'] = b'<not-a-package/>'
         self.write_archive()
         with self.assertRaises(ValueError):
             packer._validate_epub(self.path)
 
     def test_missing_spine_is_rejected(self):
-        self.members['book.opf'] = b'<package><manifest><item id="chapter" href="chapter.xhtml"/></manifest></package>'
+        self.members['OPS/book.opf'] = b'<package><manifest><item id="chapter" href="chapter.xhtml"/></manifest></package>'
         self.write_archive()
         with self.assertRaises(ValueError):
             packer._validate_epub(self.path)
 
     def test_unresolved_spine_reference_is_rejected(self):
-        self.members['book.opf'] = self.members['book.opf'].replace(b'idref="chapter"', b'idref="missing"')
+        self.members['OPS/book.opf'] = self.members['OPS/book.opf'].replace(b'idref="chapter"', b'idref="missing"')
         self.write_archive()
         with self.assertRaises(ValueError):
             packer._validate_epub(self.path)
@@ -102,6 +105,56 @@ class PackerValidationTests(unittest.TestCase):
         self.assertIsNone(result.returncode)
         self.assertIn('missing core', result.message)
         self.assertFalse((self.work/'packer.pid').exists())
+
+    def test_cleanup_timeout_preserves_pid_and_reports_pending_child(self):
+        cancel = threading.Event()
+        path = self.work / "packer.pid"
+        with patch.object(packer.subprocess, "Popen") as spawn, \
+                patch.object(packer.psutil, "Process") as ps, \
+                patch.object(packer.os, "read", return_value=b""):
+            ps.return_value.create_time.return_value = 123.0
+            ps.return_value.exe.return_value = str(self.work / "core.exe")
+            child = spawn.return_value
+            child.pid = 23
+            child.poll.return_value = None
+            child.wait.side_effect = packer.subprocess.TimeoutExpired("core.exe", 5)
+            result = packer.run_interactive_packer(self.work / "core.exe", "https://fixture.invalid/book",
+                                                   "1", "2", "1", self.work, cancel,
+                                                   job_id="test", on_process=lambda proc: cancel.set())
+        self.assertFalse(result.success)
+        self.assertEqual((result.reason, result.phase), ("cleanup", "cleanup"))
+        self.assertEqual(json.loads(path.read_bytes())["job_id"], "test")
+        self.assertIsNone(result.returncode)
+        self.assertFalse(result.released())
+        child.poll.return_value = 1
+        self.assertTrue(result.released())
+
+    def test_unconfirmed_pids_are_preserved_and_never_killed(self):
+        exe = self.work / "fixture.exe"
+        path = self.work / "packer.pid"
+        record = json.dumps({"job_id": "job", "pid": 123, "exe": str(exe), "created": 12.0})
+        for raw, job_id, started, error in (
+                ("123", "job", 12.0, None), ("{", "job", 12.0, None),
+                (record, "other", 12.0, None), (record, "job", 15.0, None),
+                (record, "job", 12.0, None), (record, "job", 12.0, packer.psutil.AccessDenied(123))):
+            with self.subTest(raw=raw, job_id=job_id, started=started, error=error), \
+                    patch.object(packer.psutil, "Process", side_effect=error) as process:
+                path.write_text(raw, encoding="utf-8")
+                process.return_value.create_time.return_value = started
+                process.return_value.exe.return_value = str(exe)
+                self.assertTrue(packer.inspect_packer_pid(self.work, exe, job_id))
+                self.assertEqual(path.read_text(encoding="utf-8"), raw)
+                process.return_value.kill.assert_not_called()
+                process.return_value.terminate.assert_not_called()
+
+    def test_only_confirmed_exited_job_pid_is_cleared(self):
+        exe = self.work / "fixture.exe"
+        path = self.work / "packer.pid"
+        path.write_text(json.dumps({"job_id": "job", "pid": 123, "exe": str(exe), "created": 12.0}))
+        with patch.object(packer.psutil, "Process", side_effect=packer.psutil.NoSuchProcess(123)):
+            self.assertEqual(packer.inspect_packer_pid(self.work, exe, "job"), "")
+            self.assertFalse(path.exists())
+            self.assertEqual(packer.inspect_packer_pid(self.work, exe, "job"), "")
 
 
 if __name__ == '__main__':
