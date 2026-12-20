@@ -15,7 +15,8 @@ class PackerValidationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='issue2-validation-')
         self.addCleanup(temporary.cleanup)
-        self.work = Path(temporary.name)
+        # 與 run_interactive_packer 一樣展開 Windows runner 的 8.3 短路徑。
+        self.work = Path(temporary.name).resolve()
         self.path = self.work / 'book.epub'
         self.members = members(text="unique-fixture-text")
 
